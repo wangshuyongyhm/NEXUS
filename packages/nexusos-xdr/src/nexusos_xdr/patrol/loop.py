@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from nexusos_xdr.agents.base import AgentBase
 
 from nexusos_xdr import task_state
-from nexusos_common import subpath  # 1960：锚点单源（design §2.1 行10）
+from nexusos_xdr.task_context import clear_task_context
 from nexusos_xdr.patrol.state import PatrolState
 
 logger = logging.getLogger("nexusos-xdr.patrol")
@@ -261,6 +261,23 @@ def _find_task_root(task_path: str) -> Optional[Path]:
         if (candidate / "output").is_dir() or (candidate / "input").is_dir():
             return candidate
     return p
+
+
+def _record_url_notify(task_id: str, status: str, result: str, error: str = "") -> None:
+    """2612111843：网址通知发出去的结果并进台账 meta.terminal_notify.url。
+
+    只记终态的那几次（卡住这类中途通知不算终态通知）。观测件：写不进去只留日志。
+    台账里通知地址为空时巡检根本不会走到这里，那一格由终态钩子记成 not_configured。
+    """
+    if status not in task_state.TERMINAL_STATES:
+        return
+    try:
+        part = {"status": result, "at": task_state.now_iso()}
+        if error:
+            part["error"] = str(error)[:200]
+        task_state.merge_task_meta(task_id, "terminal_notify", {"url": part})
+    except Exception as e:  # noqa: BLE001 — 观测件
+        logger.debug(f"[patrol] {task_id} 网址通知结果落账失败（不阻塞）: {e}")
 
 
 def _check_output_completion_triple(
@@ -710,11 +727,14 @@ def _start_patrol_thread(agent: "AgentBase", task_id: str, stop_event,
 
     每 PATROL_INTERVAL 秒检查：
     1. 小弟 TUI 弹窗 → 发 rescue_keys（B 兜底）
-    2. 三条件输出检测：空闲 + 无busy + report.md存在 → 主动标 DONE（场景1）
+    2. 输出完成检测：空闲 + 产出齐备 + 文件稳定 → 只提醒一次，不翻状态
+       （2612111838：完成只认小弟的交卷回调；超时后才在下面第 4 条里推定）
     3. stuck 检测：输出连续 N 次无变化 → 只通知不中断（场景2）
-    4. 最大存活时间到期 → 退出防泄漏（场景4）
+    4. 最大存活时间到期 → 退出防泄漏（场景4）；到期时输出完成判定成立
+       就推定 DONE（end_reason=patrol_inferred），否则标 TIMEOUT
     5. 任务终态 → 通知 caller webhook（场景5）
     6. Task 297 P0-1: step cap——工具调用计数达 max_steps → 注入 reminder
+       （2612111838：宽限过后只提醒、不判失败，终态交给超时与停滞看门狗）
     7. Task 297 P0-2: cost budget——累计成本达 cost_budget_usd → 注入 reminder
 
     daemon 线程，stop_event.set() 后退出；或存活超过 timeout 自动退出。
@@ -817,9 +837,11 @@ def _start_patrol_thread(agent: "AgentBase", task_id: str, stop_event,
         last_err = _post_webhook_with_retry(notify_url, payload, extra_headers=_cb_headers)
         if last_err is None:
             logger.info(f"[patrol] {task_id} 已通知 caller {notify_url}: {status}")
+            _record_url_notify(task_id, status, "sent")
             return
         # 3 次全败: 写 task_state 标记,主控可见
         logger.error(f"[patrol] {task_id} 通知 caller 失败(3次重试全败): {last_err}")
+        _record_url_notify(task_id, status, "failed", last_err)
         try:
             # B5回归修复(agent_f884f44a发现): 原用裸 save_state 绕过 _state_lock,
             # 与并发 update_status/callback 产生 RMW 竞态可能覆盖字段。
@@ -829,13 +851,32 @@ def _start_patrol_thread(agent: "AgentBase", task_id: str, stop_event,
         except Exception:
             pass  # 标记失败不阻断(已是最后手段)
 
-    def _mark_done(method: str, result: dict = None) -> bool:
-        """标 DONE 并通知 caller（output_detection / 19999_callback 共用）。
+    # 2612111838：最近一次 done gate 没过的项（_mark_done 记下，超时推定处写进提醒）
+    _last_gate_fail: dict = {}
+
+    def _output_conditions_hold_now() -> bool:
+        """此刻「输出完成判定」的六个条件是不是都成立（不累计、不动巡检自己的计数）。
+
+        判定真身按「连续 N 轮」累计，而且每判 True 一次就清零重来——超时判定落在
+        哪一轮是随机的，直接复用它会出现「条件明明都成立，三轮回只有一轮拿得到 True」。
+        这里拿一个一次性的 PatrolState、阈值设成 1，等于只问「这一轮六个条件过没过」。
+        """
+        return bool(_check_output_completion_triple(
+            agent=agent, task_id=task_id, task_path=task_path,
+            dispatch_start_time=dispatch_start_time, pstate=PatrolState(),
+            done_threshold=1, output_stable_sec=OUTPUT_STABLE_THRESHOLD_SEC))
+
+    def _mark_done(method: str, result: dict = None, end_reason: str = "completed") -> bool:
+        """标 DONE 并通知 caller。
 
         Task476 修复: update_status(DONE) 前先跑 done gate。
         gate 不过 → 不标 DONE（等小弟真实 done 回调走 gate），返回 False。
         fail-open: gate_engine 故障 → 降级原逻辑直接标 DONE。
         返回 True=已标 DONE，False=gate 拦截未标（patrol 继续等）。
+
+        2612111838 第一件：巡检不再在输出完成判定成立时直接标 DONE——完成只认执行者
+        的交卷回调。本函数现在只给「超时后推定」那条路用（method=patrol_inferred、
+        end_reason=patrol_inferred）；门禁不过时把没过的项记进 _last_gate_fail 供调用处写提醒。
         """
         r = result or {"summary": "patrol 输出检测判定完成", "method": method}
         logger.info(f"[patrol] {task_id} 判定疑似 DONE（method={method}），跑 done gate 验证")
@@ -880,6 +921,7 @@ def _start_patrol_thread(agent: "AgentBase", task_id: str, stop_event,
                 logger.warning(
                     f"[Task476][patrol] {task_id} done gate 未过，不标 DONE（等小弟真实回调）：{_fails}"
                 )
+                _last_gate_fail["fails"] = list(_fails)
                 return False  # 不标 DONE，patrol 继续等
         except ImportError:
             logger.warning(f"[Task476][patrol] {task_id} gate_engine 不可用（降级原逻辑直接标 DONE）")
@@ -890,7 +932,7 @@ def _start_patrol_thread(agent: "AgentBase", task_id: str, stop_event,
         logger.info(f"[patrol] {task_id} done gate 通过，标 DONE（method={method}）")
         update_ok = True
         try:
-            task_state.update_status(task_id, "DONE", result=r, end_reason="completed")
+            task_state.update_status(task_id, "DONE", result=r, end_reason=end_reason)
         except ValueError as e:
             update_ok = False
             logger.info(f"[patrol] {task_id} update_status DONE 跳过(可能 callback 已先 DONE): {e}")
@@ -922,9 +964,7 @@ def _start_patrol_thread(agent: "AgentBase", task_id: str, stop_event,
         if _dep("apply_capture_enabled")():
             try:
                 _dep("_capture_apply_candidates")(task_id=task_id, agent_id=agent.name)
-                ctx_file = Path(os.environ.get("NEXUS_TMP_DIR") or subpath("tmp")) / f"nexus_current_task_{agent.tmux_session}.txt"
-                if ctx_file.exists():
-                    ctx_file.unlink()
+                clear_task_context(agent.tmux_session)
             except Exception as _e:
                 logger.warning(f"[Task324] patrol _mark_done 钩子异常（不阻塞）: {_e}")
         return True
@@ -1091,13 +1131,30 @@ def _start_patrol_thread(agent: "AgentBase", task_id: str, stop_event,
                             logger.warning(_wlate)
                     except Exception as _e238:
                         logger.debug(f"[patrol] {task_id} 重投探测异常（不阻塞）: {_e238}")
-                    # 2. 产出文件 + 空闲 → 主动标 DONE（移到超时检查前，防边界竞态）
-
+                    # 2. 产出齐备 + 空闲：只提醒，不翻状态（2612111838 第一件）
+                    # 改前：四重确认一成立就把任务翻成 DONE。完成单里 22% 是巡检先判、
+                    # 执行者的交卷回调后到（中位早 4 分钟，最长早 5 小时），主控被叫去
+                    # 验收时小弟还在收尾。现在状态只由执行者的交卷回调来翻；这里发一条
+                    # 提醒（台账 warnings + alert 事件，只发一次），超时后才由下面 §3 推定。
                     try:
-                        if _check_output_completion():
-                            if _mark_done("output_detection"):
-                                return
-                            # gate 没过，不 return，继续 patrol 循环
+                        if _check_output_completion() and task_state.once_flag(
+                                task_id, "patrol_inferred_wait_notified"):
+                            _w1838 = (
+                                f"[patrol-inferred-wait] {task_id} 巡检推定已完成"
+                                f"（产出齐备、任务目录静默、执行者空闲 {DONE_CONFIRMATION_THRESHOLD} 轮），"
+                                f"等待执行者交卷——交卷回调到达才记 DONE，超时后才由巡检推定"
+                            )
+                            try:
+                                task_state.append_warning(task_id, _w1838)
+                            except Exception:
+                                pass
+                            try:
+                                from nexusos_xdr import session_state as _ss1838
+                                _ss1838.append_event(agent="xdr", event_type="alert",
+                                                     detail=_w1838, target=task_id)
+                            except Exception:
+                                pass
+                            logger.info(f"[patrol] {task_id} 巡检推定已完成，等待执行者交卷（不翻状态）")
                     except Exception as e:
                         logger.debug(f"[patrol] {task_id} 输出检测异常: {e}")
 
@@ -1125,10 +1182,11 @@ def _start_patrol_thread(agent: "AgentBase", task_id: str, stop_event,
 
                     # 3. 场景4: 存活超过 timeout → 二次确认窗口（Task587）
                     #    窗口内到达的真 done 直接正常终态化：小弟回调置 DONE 后
-                    #    由循环顶部终态检测捕获；输出完成由本循环 §2 输出检测
-                    #    命中（每轮都跑，等价旧的一次性"最终宽限检测"）。
-                    #    窗口过后才标 TIMEOUT；已 TIMEOUT 的迟到 done 仍走 576
-                    #    merge_late_result 补救（两条路径共存）。
+                    #    由循环顶部终态检测捕获。本循环 §2 的输出完成检测只提醒
+                    #    不翻状态（2612111838）；窗口过后才在这里判定：输出完成
+                    #    判定成立就推定 DONE，否则标 TIMEOUT。
+                    #    已 TIMEOUT 的迟到 done 走 TIMEOUT→DONE 矫正（1401-d2），
+                    #    其余终态的迟到 done 走 576 merge_late_result。
                     # T1574 B6: 墙钟硬顶优先于超时判定——elapsed 可被挂起反复冻结
                     # （:631 start_time 重置），反复续期 suspend → patrol 寿命无界
                     # （registry+pipe-pane 慢性泄漏）。wall_start 恒不冻结，双线计时
@@ -1237,6 +1295,42 @@ def _start_patrol_thread(agent: "AgentBase", task_id: str, stop_event,
                                         # 不 return——落循环尾等下一轮：活动持续=
                                         # 继续监控；活动停止=计数到阈值自然终态化
                                     else:
+                                        # 2612111838 第一件：超时已过——输出完成判定的条件此刻
+                                        # 都成立，就推定 DONE（结束原因 patrol_inferred、warnings
+                                        # 写明是推定的，主控先看终端再验收）；条件不成立照旧 TIMEOUT。
+                                        if _output_conditions_hold_now():
+                                            _r1838 = {
+                                                "summary": "巡检推定完成：超时后产出齐备且任务目录静默，"
+                                                           "执行者未交卷（end_reason=patrol_inferred，主控先看终端再验收）",
+                                                "method": "patrol_inferred",
+                                            }
+                                            if _mark_done("patrol_inferred", result=_r1838,
+                                                          end_reason="patrol_inferred"):
+                                                _st1838 = task_state.load_state(task_id) or {}
+                                                if _st1838.get("end_reason") == "patrol_inferred":
+                                                    try:
+                                                        task_state.append_warning(
+                                                            task_id,
+                                                            f"[patrol-inferred] {task_id} 超时 {timeout}s 后由巡检推定 DONE"
+                                                            f"（执行者未交卷；产出齐备、任务目录静默）——"
+                                                            f"这是推定的完成，主控先看执行者终端再验收")
+                                                    except Exception:
+                                                        pass
+                                                return
+                                            # 推定路径上的交卷门禁没过：不标 DONE，按普通超时收尾
+                                            logger.warning(
+                                                f"[patrol] {task_id} 超时且产出齐备，但 done gate 未过，不推定 DONE："
+                                                f"{_last_gate_fail.get('fails')}"
+                                            )
+                                            try:
+                                                task_state.append_warning(
+                                                    task_id,
+                                                    f"[patrol-inferred-blocked] {task_id} 超时且产出齐备，"
+                                                    f"但交卷门禁没过、不推定 DONE，按超时收尾："
+                                                    f"{_last_gate_fail.get('fails')}")
+                                            except Exception:
+                                                pass
+                                            _last_gate_fail.pop("fails", None)
                                         task_state.update_status(task_id, "TIMEOUT",
                                                                  error=f"patrol 超时 {timeout}s 无完成信号（含 {TIMEOUT_GRACE_SEC}s 二次确认窗口 + 连续 {TIMEOUT_ACTIVITY_IDLE_CYCLES} 周期无产出活动）",
                                                                  end_reason="timeout")
@@ -1291,14 +1385,11 @@ def _start_patrol_thread(agent: "AgentBase", task_id: str, stop_event,
                                 if delta:
                                     pstate.step_count += len(delta)
                                     pstate.last_window_tool_calls = cur_tools
-                                    # 写到 task_state.meta（单一真相源，cancel/查询都能看）
+                                    # 写进台账（2612111838 第五件：顶层 step_count/cost_so_far
+                                    # 与 meta 镜像一次写齐——改前只写 meta，顶层一直是初始的 0）
                                     try:
-                                        st = task_state.load_state(task_id)
-                                        if st:
-                                            meta = dict(st.get("meta") or {})
-                                            meta["step_count"] = pstate.step_count
-                                            meta["cost_so_far"] = round(pstate.cost_so_far, 4)
-                                            task_state.update_field(task_id, "meta", meta)
+                                        task_state.set_loop_counters(
+                                            task_id, pstate.step_count, pstate.cost_so_far)
                                     except Exception as _e:
                                         logger.debug(f"[patrol] {task_id} 写 step_count 失败（不阻塞）: {_e}")
 
@@ -1340,14 +1431,15 @@ def _start_patrol_thread(agent: "AgentBase", task_id: str, stop_event,
 
                         if step_cap_hit and pstate.step_cap_fired_at is None:
                             reminder = _dep("build_cap_reminder")(
-                                f"已到 step cap ({max_steps}，当前 {pstate.step_count})"
+                                f"已到 step cap ({max_steps}，当前 {pstate.step_count})",
+                                hard_kill=False,  # 2612111843：步数上限只提醒不判失败，文案说真话
                             )
                             if agent.send_keys([reminder]):
                                 pstate.step_cap_fired_at = now_mono
                                 logger.warning(
                                     f"[patrol] {task_id} ⚠️ step cap 触发 "
-                                    f"({pstate.step_count}/{max_steps})，已注入 reminder，"
-                                    f"宽限 {CAP_GRACE_PERIOD_SEC}s"
+                                    f"({pstate.step_count}/{max_steps})，已注入 reminder"
+                                    f"（宽限 {CAP_GRACE_PERIOD_SEC}s 后仍无 done 只提醒、不判失败）"
                                 )
 
                         if cost_cap_hit and pstate.cost_cap_fired_at is None:
@@ -1362,28 +1454,52 @@ def _start_patrol_thread(agent: "AgentBase", task_id: str, stop_event,
                                     f"宽限 {CAP_GRACE_PERIOD_SEC}s"
                                 )
 
-                        # --- grace period 到期：硬杀（走现有 timeout 路径标 FAILED）---
-                        # 任一 cap 触发后超过 CAP_GRACE_PERIOD_SEC 仍未 done → 强制结束
+                        # --- grace period 到期 ---
+                        # step cap（2612111838 第二件）：宽限过后不再判失败，只提醒一次
+                        # （台账 warnings + alert 事件），终态交给超时和停滞看门狗。背景：步数
+                        # 到上限的 5 张单执行者后来都交了卷，台账却永远记着失败、签收不了。
+                        # cost cap：照旧硬杀（走现有 timeout 路径标 FAILED，费用预算那条不动）。
                         for cap_name, fired_at in (
                             ("step_cap", pstate.step_cap_fired_at),
                             ("cost_cap", pstate.cost_cap_fired_at),
                         ):
-                            if fired_at is not None and (now_mono - fired_at) >= CAP_GRACE_PERIOD_SEC:
-                                logger.error(
-                                    f"[patrol] {task_id} {cap_name} 宽限到期仍无 done，强制结束"
-                                )
+                            if fired_at is None or (now_mono - fired_at) < CAP_GRACE_PERIOD_SEC:
+                                continue
+                            if cap_name == "step_cap":
                                 try:
-                                    cur = task_state.load_state(task_id)
-                                    if cur and cur.get("status") not in task_state.TERMINAL_STATES:
-                                        task_state.update_status(
-                                            task_id, "FAILED",
-                                            error=f"{cap_name} 触发后宽限 {CAP_GRACE_PERIOD_SEC}s 无 done",
-                                            end_reason="cap_exceeded",
+                                    if task_state.once_flag(task_id, "step_cap_overdue"):
+                                        _w_cap = (
+                                            f"[step-cap-overdue] {task_id} 已到步数上限"
+                                            f"（{max_steps}，当前 {pstate.step_count}）且宽限 "
+                                            f"{CAP_GRACE_PERIOD_SEC}s 已过仍无 done——只提醒不判失败，"
+                                            f"终态交给超时与停滞看门狗"
                                         )
-                                        _notify_caller("FAILED", {"method": cap_name + "_force_kill"})
-                                except Exception as _e:
-                                    logger.error(f"[patrol] {task_id} {cap_name} 强制结束失败: {_e}")
-                                return
+                                        task_state.append_warning(task_id, _w_cap)
+                                        from nexusos_xdr import session_state as _ss_cap
+                                        _ss_cap.append_event(agent="xdr", event_type="alert",
+                                                             detail=_w_cap, target=task_id)
+                                except Exception as _e_cap:
+                                    logger.debug(f"[patrol] {task_id} 步数上限提醒落账失败（不阻塞）: {_e_cap}")
+                                logger.warning(
+                                    f"[patrol] {task_id} step cap 宽限 {CAP_GRACE_PERIOD_SEC}s 已过仍无 done"
+                                    f"——只提醒不判失败（{pstate.step_count}/{max_steps}）"
+                                )
+                                continue
+                            logger.error(
+                                f"[patrol] {task_id} {cap_name} 宽限到期仍无 done，强制结束"
+                            )
+                            try:
+                                cur = task_state.load_state(task_id)
+                                if cur and cur.get("status") not in task_state.TERMINAL_STATES:
+                                    task_state.update_status(
+                                        task_id, "FAILED",
+                                        error=f"{cap_name} 触发后宽限 {CAP_GRACE_PERIOD_SEC}s 无 done",
+                                        end_reason="cap_exceeded",
+                                    )
+                                    _notify_caller("FAILED", {"method": cap_name + "_force_kill"})
+                            except Exception as _e:
+                                logger.error(f"[patrol] {task_id} {cap_name} 强制结束失败: {_e}")
+                            return
                     except Exception as e:
                         logger.debug(f"[patrol] {task_id} Task297 cap 检测异常（不阻塞）: {e}")
 

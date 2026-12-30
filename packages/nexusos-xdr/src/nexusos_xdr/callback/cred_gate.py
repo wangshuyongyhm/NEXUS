@@ -111,6 +111,24 @@ def should_reject(outcome: str, mode: str) -> bool:
     return False
 
 
+def caller_mismatch(state, source: str) -> str:
+    """终态回调的来源校验（任务 2612130131，未决池 #2552）：调用方是不是台账里这一单的执行者。
+
+    返回空串 = 是；否则返回拒绝理由。台账里拿不出执行者、或回调没说调用方是谁，都算对不上——
+    这两处宁可拒，不静默放行（与凭据闸门异常时落在「不放过」一侧同一个口径）。
+    非终态回调那处的旧写法（两边都有才比）不动，不在本单范围。
+    """
+    callee = str((state or {}).get("callee") or "").strip()
+    caller = str(source or "").strip()
+    if not callee:
+        return "台账里没有这一单的执行者（callee），无从核对调用方"
+    if not caller:
+        return "回调没有带调用方（source），无从核对是不是这一单的执行者"
+    if caller != callee:
+        return "source 与任务 callee 不符（终态回调校验，2612130131）"
+    return ""
+
+
 def is_missing_cred_report(body, status) -> bool:
     """这次回调是不是「拿不到派单凭据 → 报不规范派单」那条只记录通道。
 

@@ -26,7 +26,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from nexusos_xdr import dispatchd
-from nexusos_common import subpath  # 1960：锚点单源（design §2.1 行10）
+from nexusos_xdr.task_context import clear_task_context
 from pathlib import Path  # Task 2611230853 件四：自动补齐要列任务目录里的 .md
 from nexusos_xdr import spill  # Task311 S1: callback 大 summary 外溢
 from nexusos_xdr.task_aliases import task_id_aliases
@@ -75,6 +75,15 @@ def register_routes(mcp) -> None:
     mcp.custom_route("/callback", methods=["POST"])(http_callback)
     # 2611231133：回调凭据闸门的只读状态接口（模式 + 最近 24h 按来源的三类计数）
     mcp.custom_route("/callback_cred_stats", methods=["GET"])(http_callback_cred_stats)
+    # 2612111843 第一件：总线启动时登记「进入终态」钩子——任务第一次进终态（以及判失败
+    # 后因交卷迁回完成）给主控发一条推送。只在这里登记：测试与命令行进程不调本函数，
+    # 所以只有真正的总线进程会推（测试里不许发真实推送）。登记失败只告警，不影响路由。
+    try:
+        from nexusos_xdr import notify_push as _np_hook, task_state as _ts_hook
+
+        _ts_hook.register_terminal_hook("terminal_push", _np_hook.terminal_push_hook)
+    except Exception as _hook_e:  # noqa: BLE001 — 告知件，登记不上只是不推
+        logger.warning(f"[2612111843] 终态推送钩子登记失败（状态写入不受影响，只是不推）: {_hook_e}")
 
 
 
@@ -142,6 +151,39 @@ def _autofix_registration(task_id: str, task_path: str, files: list, status: str
     return notes
 
 
+def _fill_pending_outcomes(kb, cands: list, task_id: str) -> int:
+    """给已 annotate 的套用记录补 pending 占位，返回计入的条数（Task412 通电）。
+
+    record_apply_outcome 用返回值报告失败（ok=False，带状态码），不抛异常——
+    只有 ok 为真才计入；抛异常的单条跳过，其余照填。
+    """
+    filled = 0
+    for cand in cands:
+        # attempt 已在 search 时 annotate 过——直接补 pending 占位
+        try:
+            written = kb.record_apply_outcome(
+                apply_attempt_id=cand["attempt_id"],
+                exp_id=cand["exp_id"],
+                result="pending",
+                evidence=f"auto by callback task_id={task_id}",
+                by="system/callback-pending-fill",  # 2611230944 甲-6
+                on_behalf=True,
+                entry="system",
+                system_flow="callback-pending-fill",  # 2611230960 乙：显式系统流程参数
+            )
+        except Exception as ae:  # noqa: BLE001 — 单条失败不中断整批
+            logger.warning(f"[Task412] pending 回填 exp={cand.get('exp_id')} 失败: {ae}")
+            continue
+        if written.get("ok"):
+            filled += 1
+        else:
+            logger.warning(
+                f"[Task412] pending 回填 exp={cand.get('exp_id')} 未计入: "
+                f"status={written.get('status')} {written.get('error')}"
+            )
+    return filled
+
+
 def _build_gate_context(task_id: str, task_path: str, files: list,
                         summary: str, body: dict) -> dict:
     """bg-gate context 组装单点（Task 2611111775）——callback 载荷全量转发。
@@ -190,10 +232,13 @@ async def http_callback(request: Request) -> JSONResponse:
             "status": "done" | "failed" | "progress" | "started" | "need_decision",
             "summary": "...",
             "files": ["..."],
-            "tests": {"passed": N, "failed": N}
+            "tests": {"passed": N, "failed": N},
+            "steps": N,            # 可选：执行者自报的步数（整数），只在 done 时收
+            "cost_usd": 0.12       # 可选：执行者自报的费用（美元，小数），只在 done 时收
         }
 
     status 大小写都接受（task_state 用大写 DONE/FAILED，小弟回调常用小写）。
+    steps 与 cost_usd（2612111843）：凭据核验过了才读，范围不对回 400，只增不减地落台账。
     """
     try:
         body = await request.json()
@@ -269,6 +314,10 @@ async def http_callback(request: Request) -> JSONResponse:
     # 状态必须是 need_decision 且带明确标记字段（cred_gate.MISSING_CRED_REPORT_FIELD），
     # 两种模式都接受、只在状态接口单列计数，不改任务状态、不触发自动判定。
     # 标记判定本身失败 → 当普通回调处理（按凭据规则走），不往「放过」一侧倒。
+    # 2612111838 第三件：记下这次回调出示的派单凭据是否与台账一致——
+    # FAILED 单改回 DONE 只认这种回调（无凭据的只做迟到合并，见下面 done 分支）。
+    _cred_verified_1838 = False
+    _cred_outcome_1843 = "unknown"   # 这次回调出示凭据的结论（verified / missing / wrong），随回调留痕
     try:
         from nexusos_xdr.callback import cred_gate as _cg_rep1133
         _miss_report1133 = _cg_rep1133.is_missing_cred_report(body, status)
@@ -290,6 +339,8 @@ async def http_callback(request: Request) -> JSONResponse:
         else:
             _ledger_cred1133 = str((state or {}).get("credential_id") or "").strip()
             _outcome1133 = _cg1133.decide(_presented1133, _ledger_cred1133, _mode1133)
+            _cred_verified_1838 = (_outcome1133 == _cg1133.OUTCOME_VERIFIED)
+            _cred_outcome_1843 = str(_outcome1133)
             _cg1133.record(_outcome1133, task_id, source, status,
                            detail=(f"mode={_mode1133}" + (f"；{_mode_err1133}" if _mode_err1133 else "")))
             if _cg1133.should_reject(_outcome1133, _mode1133):
@@ -324,13 +375,25 @@ async def http_callback(request: Request) -> JSONResponse:
             }, status_code=403)
 
     if status in ("done", "completed", "success"):
+        # === 任务 2612130131（未决池 #2552）：调用方必须是台账里这一单的执行者 ===
+        # 第一道只比「出示的凭据」与台账凭据，「记录」模式下没出示会放行到这里；第二道从前只验
+        # 台账里那张凭据自己有效，不看是谁来的。这里补：source 必须等于台账的 callee；台账里拿不出
+        # 执行者、或回调没说调用方是谁，一律拒（宁可拒，不静默放行）。
+        from nexusos_xdr.callback import cred_gate as _cg_caller0131
+        _caller_why0131 = _cg_caller0131.caller_mismatch(state, source)
+        if _caller_why0131:
+            logger.warning(f"[2612130131] {task_id} 完成回调来源校验失败: {_caller_why0131}，拒绝")
+            return JSONResponse(
+                {"ok": False, "rejected": True, "reason": _caller_why0131},
+                status_code=403,
+            )
         # === Task393 P1: 凭据校验 fail-closed（无凭据新task→真403）===
         # P0 是 fail-open warn 观察期。P1 升级为 fail-closed 强制。
         # 紧急开关：CRED_FAIL_OPEN=1 临时退回 fail-open（防凭据 bug 阻断所有 task）
         # 老 task 兼容：credential_id NULL + created 7 天内 → warn 放行（超 7 天 403）
         # Task532 P-d4 设计妥协标注：此处只校验 task 名下凭据（dispatch 时签发给该
-        # task），不校验"请求方"身份——知道 task_id 的进程可 POST done 是已接受的
-        # 妥协（回调方是小弟 session 本身，无独立凭据链路；升级需 done_cred 签发点）
+        # task）——任务 2612130131 起，进分支先核对调用方就是台账里的执行者（见上），
+        # 验凭据时把执行者当受众一起传（expected_bearer）。
         import os as _os_p1
         _cred_fail_open = _os_p1.environ.get("CRED_FAIL_OPEN", "0") == "1"
         _cred_id = state.get("credential_id") if state else None
@@ -339,7 +402,7 @@ async def http_callback(request: Request) -> JSONResponse:
             # 新 task（P1 后 dispatch）：凭据校验
             try:
                 from nexusos_xdr.credential import verify_credential
-                _valid, _detail = verify_credential(_cred_id, "dispatch_cred")
+                _valid, _detail = verify_credential(_cred_id, "dispatch_cred", str(state.get("callee") or "").strip())
                 if not _valid:
                     if _cred_fail_open:
                         logger.warning(f"[Task393] {task_id} 凭据校验失败(CRED_FAIL_OPEN=1): {_detail}")
@@ -382,6 +445,15 @@ async def http_callback(request: Request) -> JSONResponse:
                     "reason": f"老task兼容期已过({ _age_days:.1f}d>7d), 无凭据",
                     "msg": "凭据体系已强制生效。请重新 dispatch 获取凭据。",
                 }, status_code=403)
+
+        # === 2612111843 第四件：执行者自报的费用与步数（可选字段；凭据核验过了才读）===
+        # 巡检的费用靠解析执行者终端文本，终端不打印的执行者永远是 0——所以让执行者
+        # 在完成回调里如实报。类型或范围不对直接 400（合法的客户端不会发出这种值）。
+        _usage_1843, _usage_err_1843 = task_state.parse_reported_usage(body)
+        if _usage_err_1843:
+            return JSONResponse(
+                {"ok": False, "rejected": True, "reason": f"自报用量不合法: {_usage_err_1843}"},
+                status_code=400)
 
         result = {
             "summary": summary,
@@ -430,7 +502,13 @@ async def http_callback(request: Request) -> JSONResponse:
         # trade-off：gate 从"REJECT 阻断 DONE"降级为"WARN 记录不阻断"——
         # callback 死锁比个别谎报没被 gate 拦严重得多。gate 拦谎报移到主控验收。
         def _bg_gate_check(_task_id, _body, _state, _files, _summary, _done_ev):
-            """后台 gate 检查，结果记 warnings（不阻断 DONE）。"""
+            """后台 gate 检查，结果记 warnings（不阻断 DONE）。
+
+            2612111843：收尾把结论写进台账 meta.gate_result（通过没有、被硬拦没有、
+            哪几项没过、何时写的）——回调客户端靠这个字段等门禁结果。门禁还在跑时
+            这个字段不存在，谁也不能拿状态字段猜成「通过」。
+            """
+            _ge, _gate_exc = None, None
             try:
                 # Task639 C4: 线程参数 _state 是 done 时刻快照——gate 排队期间
                 # patrol 可能已改写 task_state。重新 load 用最新态（None 时回退快照）。
@@ -537,7 +615,12 @@ async def http_callback(request: Request) -> JSONResponse:
                     except Exception as _af_e:
                         logger.warning("[Task1450][autofill] %s 异常(不阻塞): %s", _task_id, _af_e)
             except Exception as _ge_err:
+                _gate_exc = f"{type(_ge_err).__name__}: {_ge_err}"
                 logger.warning("[Task492][bg-gate] %s gate 后台检查异常(不阻塞): %s", _task_id, _ge_err)
+            try:
+                task_state.record_gate_result(_task_id, _ge, _gate_exc)
+            except Exception as _gr_err:  # noqa: BLE001 — 结论写不进台账只告警，不影响已完成的主链
+                logger.warning("[2612111843] %s 门禁结论落账失败（不阻断）: %s", _task_id, _gr_err)
         # P0-2 (Task 2611111759): DONE 落定事件——硬拦翻转需等主流程终态写入完成，
         # threading.Event 高效等待替代 sleep 轮询（C2 反模式根因修复）。
         _done_ev = threading.Event()
@@ -577,23 +660,7 @@ async def http_callback(request: Request) -> JSONResponse:
             if _cands_s6:
                 _src_s6 = body.get("source") or body.get("session") or "unknown"
                 _kb_s6 = _SK_s6(agent_id=_src_s6)
-                _ok_s6 = 0
-                for _c in _cands_s6[:10]:
-                    try:
-                        # attempt 已在 search 时 annotate 过——直接补 pending 占位
-                        _kb_s6.record_apply_outcome(
-                            apply_attempt_id=_c["attempt_id"],
-                            exp_id=_c["exp_id"],
-                            result="pending",
-                            evidence=f"auto by callback task_id={task_id}",
-                            by="system/callback-pending-fill",  # 2611230944 甲-6
-                            on_behalf=True,
-                            entry="system",
-                            system_flow="callback-pending-fill",  # 2611230960 乙：显式系统流程参数
-                        )
-                        _ok_s6 += 1
-                    except Exception as _ae:
-                        logger.warning(f"[Task412] pending 回填 exp={_c.get('exp_id')} 失败: {_ae}")
+                _ok_s6 = _fill_pending_outcomes(_kb_s6, _cands_s6[:10], task_id)
                 logger.info(f"[Task412] {task_id} 通电 pending 回填 {_ok_s6}/{len(_cands_s6)}（读 apply_attempt，B1）")
         except psycopg2.OperationalError as _oe:
             # T628 C2: PG 断连/不可达单独分级——通电（认知闭环占位）整体失效，
@@ -609,11 +676,27 @@ async def http_callback(request: Request) -> JSONResponse:
 
         _update_failed = False
         _merged_late = False
-        try:
-            await anyio.to_thread.run_sync(lambda: task_state.update_status(task_id, "DONE", result=result, end_reason="completed"))
-        except ValueError as e:
+        _merged_state = None   # 迟到合并后的台账（响应文案里的结束原因与合并前状态取自这里）
+        # 2612111838 第三件：判失败后交卷到达的单回到待验收。状态机放行了 FAILED→DONE
+        # （原因强制 done_after_failure、照记 done_late），这里把住「谁来触发」：
+        # 只有出示了与本任务台账一致的派单凭据的 done 回调才迁移；无凭据（record 模式下
+        # 不被拒）或对不上的，照旧只做迟到合并（status 仍 FAILED）。CANCELLED 不在
+        # 迁移表里，自然落到合并。
+        _reopened_from_failed = False
+        _was_failed = bool(state) and state.get("status") == "FAILED"
+        if _was_failed and not _cred_verified_1838:
             _update_failed = True
-            logger.warning(f"[callback] {task_id} update_status DONE 失败: {e}")
+            logger.info(f"[2612111838] {task_id} FAILED 单收到没出示有效凭据的 done：不改回 DONE，只做迟到合并")
+        else:
+            try:
+                _st_after_done = await anyio.to_thread.run_sync(
+                    lambda: task_state.update_status(task_id, "DONE", result=result, end_reason="completed"))
+                _reopened_from_failed = (
+                    isinstance(_st_after_done, dict) and _st_after_done.get("done_late_from_status") == "FAILED")
+            except ValueError as e:
+                _update_failed = True
+                logger.warning(f"[callback] {task_id} update_status DONE 失败: {e}")
+        if _update_failed:
             # === Task576 例③: 终态吸收——迟到 done 合并非丢弃 ===
             # Task562 实锤: patrol 先标 TIMEOUT 后真 done 到达，原逻辑只记 WARNING，
             # result 丢失、轮询方永远等不到。现走 merge_late_result 合并进终态记录
@@ -622,7 +705,7 @@ async def http_callback(request: Request) -> JSONResponse:
                 _merged = await anyio.to_thread.run_sync(
                     lambda: task_state.merge_late_result(task_id, result=result)
                 )
-                _merged_late = True
+                _merged_state, _merged_late = _merged, True
                 # T1556 B8: 重复 done（原终态 DONE）走字段级合并保第一次产出，
                 # 日志区分重复与真迟到（duplicate_done），不再统一称"迟到"。
                 _dup = bool(_merged.get("duplicate_done"))
@@ -634,6 +717,32 @@ async def http_callback(request: Request) -> JSONResponse:
                 )
             except ValueError as _me:
                 logger.warning(f"[Task576] {task_id} 迟到 done 合并失败: {_me}")
+        if _reopened_from_failed:
+            # 改回待验收是主控要马上知道的事（他那边等待器早按失败返回了）：落一条 alert 事件
+            try:
+                from nexusos_xdr import session_state as _ss_1838
+                _ss_1838.emit_system_event(
+                    source or "xdr", "alert",
+                    detail=f"[done-after-failure] {task_id} 判失败后交卷到达，已改回 DONE（待验收）："
+                           f"end_reason=done_after_failure，可以签收",
+                    target=f"task:{task_id}",
+                )
+            except Exception as _ev_1838:  # noqa: BLE001 — 观测件，发不出去不影响回调
+                logger.warning(f"[2612111838] {task_id} 改回待验收的事件落流失败（不阻断）: {_ev_1838}")
+        # 2612111843 第四件：凭据与台账一致的自报用量才采信并落台账（只增不减）；
+        # 没出示有效凭据的不采信，但在回调留痕里写明。凭据结论也随回调留痕
+        # （监控按它判「判失败之后仍有带凭据的完成回调」这一类）。
+        body["cred_outcome"] = _cred_outcome_1843
+        _usage_applied_1843 = None
+        if _usage_1843["steps"] is not None or _usage_1843["cost_usd"] is not None:
+            if _cred_verified_1838:
+                try:
+                    _usage_applied_1843 = await anyio.to_thread.run_sync(
+                        lambda: task_state.merge_reported_usage(task_id, **_usage_1843))
+                except Exception as _uu_1843:  # noqa: BLE001 — 用量是附属信息，写不进去不影响交卷
+                    logger.warning(f"[2612111843] {task_id} 自报用量落账失败（不阻断 done）: {_uu_1843}")
+            else:
+                body["usage_not_applied"] = "回调未出示有效凭据，自报用量不采信"
         _done_ev.set()  # P0-2: 终态已落定（DONE/迟到合并），bg 硬拦可安全判定
         await anyio.to_thread.run_sync(lambda: task_state.append_callback(task_id, body))
 
@@ -745,11 +854,7 @@ async def http_callback(request: Request) -> JSONResponse:
             if apply_capture_enabled():
                 callee = body.get("source") or body.get("session") or "unknown"
                 _capture_apply_candidates(task_id=task_id, agent_id=callee)
-                # 清理上下文文件
-                from pathlib import Path
-                ctx_file = Path(os.environ.get("NEXUS_TMP_DIR") or subpath("tmp")) / f"nexus_current_task_{callee}.txt"
-                if ctx_file.exists():
-                    ctx_file.unlink()
+                clear_task_context(callee)
         except Exception as _e:
             logger.warning(f"[Task326] callback apply_candidates 钩子异常（不阻塞）: {_e}")
 
@@ -816,11 +921,23 @@ async def http_callback(request: Request) -> JSONResponse:
         # B3 修复续: update_status 失败时返回真实状态(非假 DONE),让小弟知道
         # Task576 例③: 合并成功时如实返回 DONE_LATE（done 事实已入终态记录）
         if _merged_late:
+            # 2612111843 第五件第 2 点：文案里的结束原因与合并前状态取自台账，不再写死
+            # done_after_timeout——推定完成之后的重复交卷、判失败之后的迟到合并都对不上。
+            _ms = _merged_state or {}
+            _from_st = str(_ms.get("done_late_from_status") or (state or {}).get("status") or "?")
+            _real_reason = str(_ms.get("end_reason") or "?")
+            if _ms.get("duplicate_done"):
+                _late_text = (f"任务此前已是终态 {_from_st}（结束原因 {_real_reason}），这次是重复交卷："
+                              f"已按字段合并（第一次的产出优先），状态没有变。")
+            else:
+                _late_text = (f"任务此前已终态为 {_from_st}（结束原因 {_real_reason}），迟到 done 已合并: "
+                              f"result 已填充, done_late=True；状态没有变，仍是 {_from_st}。"
+                              + ("这次回调没有出示有效凭据——出示了才会把失败的单改回 DONE。"
+                                 if _from_st == "FAILED" else ""))
             return JSONResponse({
                 "ok": True, "task_id": task_id, "status": "DONE_LATE",
-                "warning": "任务已先终态化(如 TIMEOUT)，迟到 done 已合并: "
-                           "result 已填充, end_reason=done_after_timeout, done_late=True。"
-                           "主控 GET /task 可见完整产出。",
+                "end_reason": _real_reason, "merged_from_status": _from_st,
+                "warning": _late_text,
             })
         if _update_failed:
             _real_state = task_state.load_state(task_id) or {}
@@ -830,9 +947,28 @@ async def http_callback(request: Request) -> JSONResponse:
                 "ok": False, "task_id": task_id, "status": _real_status,
                 "warning": f"update_status 失败,任务当前状态为 {_real_status}(可能是 patrol 已先标终态)。callback 已记录。",
             })
+        if _reopened_from_failed:
+            # 2612111838 第三件：如实告诉执行者——这张单曾被判失败，交卷到达后改回了待验收
+            return JSONResponse({
+                "ok": True, "task_id": task_id, "status": "DONE", "end_reason": "done_after_failure",
+                "warning": "任务此前被判失败,这次交卷已改回 DONE(回到待验收): "
+                           "end_reason=done_after_failure, done_late=True。主控可以正常签收。",
+            })
+        if _usage_applied_1843 is not None:
+            return JSONResponse({"ok": True, "task_id": task_id, "status": "DONE",
+                                 "usage_applied": _usage_applied_1843})
         return JSONResponse({"ok": True, "task_id": task_id, "status": "DONE"})
 
     elif status in ("failed", "error"):
+        # === 任务 2612130131（未决池 #2552）：失败分支补来源校验，口径与完成回调那处相同 ===
+        from nexusos_xdr.callback import cred_gate as _cg_caller0131
+        _caller_why0131 = _cg_caller0131.caller_mismatch(state, source)
+        if _caller_why0131:
+            logger.warning(f"[2612130131] {task_id} 失败回调来源校验失败: {_caller_why0131}，拒绝")
+            return JSONResponse(
+                {"ok": False, "rejected": True, "reason": _caller_why0131},
+                status_code=403,
+            )
         try:
             await anyio.to_thread.run_sync(lambda: task_state.update_status(task_id, "FAILED", error=summary, end_reason="error"))
         except ValueError as e:
@@ -842,17 +978,18 @@ async def http_callback(request: Request) -> JSONResponse:
 
     elif status in ("progress", "started", "need_decision"):
         # 非终态——只 append_callback 不改状态机
-        # T628 C1: 来源校验对齐 done 路径的 fail-closed 模式——body.source 必须与
-        # task_state.callee 一致（小弟回调链真实流量即如此：dispatch 注册 callee=
-        # 小弟 tool 名，回调 source 同名）。伪造者可猜 task_id 但对不上 callee。
-        # 校验失败 403（与 search 凭据 403 同语义），不 append（防 callbacks[] 膨胀）。
-        _callee = state.get("callee") if state else None
-        if _callee and source and source != _callee:
-            logger.warning(
-                f"[callback] {task_id} 非终态 {status} 来源校验失败: source={source!r} != callee={_callee!r}，拒绝"
-            )
+        # 来源校验（T628 C1 立；任务 2612130233 补严，未决池 #2668）：调用方必须就是台账里
+        # 这一单的执行者，与完成、失败两处用同一个判定（cred_gate.caller_mismatch）。
+        # 从前是「两边都有才比」，缺一边静默放行；现在缺一边也拒。校验失败 403
+        # （与 search 凭据 403 同语义），不 append（防 callbacks[] 膨胀），响应里说清缺的是哪一边。
+        # 判定函数的理由文字是按终态写的，这里只把括号里的说明换成非终态的，判定本身不另写一套。
+        from nexusos_xdr.callback import cred_gate as _cg_mid
+        _why_mid = _cg_mid.caller_mismatch(state, source)
+        if _why_mid:
+            _why_mid = _why_mid.replace("（终态回调校验，2612130131）", "（非终态回调校验，T628）")
+            logger.warning(f"[callback] {task_id} 非终态 {status} 来源校验失败: {_why_mid}，拒绝")
             return JSONResponse(
-                {"error": f"source 与任务 callee 不符（非终态回调校验，T628）"},
+                {"error": _why_mid, "rejected": True},
                 status_code=403,
             )
         # T628 C1: callbacks[] 长度上限（防膨胀——非终态无自然上限，恶意/失控小弟

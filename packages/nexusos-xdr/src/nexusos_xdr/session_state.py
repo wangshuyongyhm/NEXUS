@@ -167,6 +167,8 @@ STALE_REMOVE_THRESHOLD = 900  # 15 分钟
 def validate_agent(agent: str) -> tuple:
     """校验 agent 身份是否合法（必须在 AGENT_REGISTRY 注册过）。
 
+    已退役的名字仍算合法：发事件、注销遗留在场记录、声明意图都要用它；拦的只是进在场表
+    （见 _retired_reason），报错里列的名单也不带它。
     Returns:
         (valid: bool, reason: str)
     """
@@ -183,11 +185,29 @@ def validate_agent(agent: str) -> tuple:
         from nexusos_xdr.agents import AGENT_REGISTRY, ensure_launchd_registered
         ensure_launchd_registered()  # lazy init: 首次校验时触发 launchd 自动注册
         if agent not in AGENT_REGISTRY:
-            known = sorted(AGENT_REGISTRY.keys())
-            return False, f"未注册 agent '{agent}'（已注册: {known}）"
+            # 已退役的名字留在登记表里（软退役：恢复时改回状态即可），但不列进可登记名单（agent-retirement §1）
+            known = sorted(name for name, entry in AGENT_REGISTRY.items()
+                           if entry.get("status") != "retired")
+            return False, f"未注册 agent '{agent}'（可登记: {known}）"
     except Exception:
         pass  # import 失败时降级（只做格式校验）
     return True, "ok"
+
+
+def _retired_reason(agent: str) -> str:
+    """已退役的名字不进在场表（agent-retirement §1：retired 在名单里隐藏）。
+
+    只拦「进场」——register 与 heartbeat；注销、发事件、声明意图照旧放行：
+    清掉退役名字遗留下来的在场记录、给它留审计痕迹，走的都是这些口。
+    返回空串 = 没退役（登记表读不了时也按没退役，交给 validate_agent 的口径）。
+    """
+    try:
+        from nexusos_xdr.agents import AGENT_REGISTRY
+        if (AGENT_REGISTRY.get(agent) or {}).get("status") == "retired":
+            return f"agent '{agent}' 已退役，不再受理在场登记与心跳（恢复见 agent-retirement §3）"
+    except Exception:  # silent: 登记表读不了时这一层不拦，由 validate_agent 按原口径处理  # noqa: BLE001
+        pass
+    return ""
 
 
 def now_iso() -> str:
@@ -233,6 +253,84 @@ def save_sessions(sessions: Dict[str, Any]) -> None:
     atomic_write_json(SESSIONS_FILE, sessions)
 
 
+# ============================================================================
+# presence-tombstones.json — 在场墓碑（任务 2612230025：存活证据复活）
+# ============================================================================
+# 清理（cleanup_stale_sessions）与注销（unregister_agent）pop 在场记录之前，把
+# {agent: {session_id, role, current_task, removed_at}} 合写进墓碑文件；之后带合法身份的 answer 事件
+# 触发 heartbeat_agent 的重建分支时，按墓碑回填 role / current_task / session_id 并销墓碑。
+# 没有墓碑，pop 之后记录已不存在、摘要无从保留（references §1 清理双链实证）。
+# TTL=1800s（2×900s 清理阈值）：太短会让「清理-复活」竞态里刚落的墓碑先过期，太长会让陈年摘要复活出来；
+# 惰性过期——每次读写墓碑顺手清掉过期的（同 gate-grace-alerted.json 的 26h 清理先例）。
+# 墓碑文件按当前 SESSION_DIR 推导（测试夹具改了 SESSION_DIR 就跟着走，绝不写真实目录）。
+PRESENCE_TOMBSTONE_TTL = 1800
+
+
+def _tombstones_file() -> Path:
+    return SESSION_DIR / "presence-tombstones.json"
+
+
+def _parse_iso_ts(ts: Any) -> Optional[datetime]:
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except Exception:  # noqa: BLE001 — 解析不了的 removed_at 当无效墓碑
+        return None
+
+
+def _purge_expired_tombstones(tombs: Dict[str, Any], now: datetime) -> Dict[str, Any]:
+    """惰性过期：removed_at 超过 PRESENCE_TOMBSTONE_TTL 的（或时间无效的）丢掉。"""
+    kept: Dict[str, Any] = {}
+    for name, t in (tombs or {}).items():
+        ts = _parse_iso_ts((t or {}).get("removed_at", ""))
+        if ts is None or (now - ts).total_seconds() > PRESENCE_TOMBSTONE_TTL:
+            continue
+        kept[name] = t
+    return kept
+
+
+def _load_tombstones(now: datetime) -> Dict[str, Any]:
+    tombs = safe_read_json(_tombstones_file(), default={}, log_warnings=False) or {}
+    return _purge_expired_tombstones(tombs if isinstance(tombs, dict) else {}, now)
+
+
+def _write_tombstones_locked(removed: Dict[str, Dict[str, Any]]) -> None:
+    """把刚被移除的在場记录摘要写进墓碑。调用方已持 _sessions_lock（与 pop / save_sessions 同一临界区）。
+    removed = {agent: {session_id, role, current_task}}，removed_at 由这里盖。"""
+    if not removed:
+        return
+    now = datetime.now(timezone.utc)
+    tombs = _load_tombstones(now)
+    for name, info in removed.items():
+        info = info or {}
+        tombs[name] = {
+            "session_id": str(info.get("session_id", "") or ""),
+            "role": str(info.get("role", "") or ""),
+            "current_task": str(info.get("current_task", "") or ""),
+            "removed_at": now.isoformat(),
+        }
+    ensure_dir()
+    atomic_write_json(_tombstones_file(), tombs)
+
+
+def _take_tombstone(agent: str, session_id: str = "") -> Optional[Dict[str, str]]:
+    """重建分支取墓碑回填并销墓碑（只回填一次）。调用方已持 _sessions_lock。
+    session_id 严格相等才认；body 没带 session_id 时只认新鲜（TTL 内，_load_tombstones 已过滤）的墓碑。
+    带了会话号却对不上=不是同一场会话：不回填也不销（留给真正的那一场）。"""
+    tombs = _load_tombstones(datetime.now(timezone.utc))
+    t = tombs.get(agent)
+    if not t:
+        return None
+    if session_id and str(t.get("session_id", "") or "") != session_id:
+        return None
+    tomb = {"session_id": str(t.get("session_id", "") or ""),
+            "role": str(t.get("role", "") or ""),
+            "current_task": str(t.get("current_task", "") or "")}
+    tombs.pop(agent, None)   # 销墓碑
+    ensure_dir()
+    atomic_write_json(_tombstones_file(), tombs)
+    return tomb
+
+
 def register_agent(
     agent: str,
     role: str = "executor",
@@ -251,11 +349,18 @@ def register_agent(
     Returns:
         更新后的完整在场景
     Raises:
-        ValueError: agent 身份校验失败
+        ValueError: agent 身份校验失败，或名字已退役（不进在场表）
     """
     valid, reason = validate_agent(agent)
     if not valid:
         raise ValueError(reason)
+    retired = _retired_reason(agent)
+    if retired:
+        try:
+            append_event(agent, "register_refused", detail=retired)
+        except Exception as _re:  # noqa: BLE001 — 留痕失败不掩盖拒绝本身
+            logger.warning("[presence] register_refused 事件留痕失败: %s", _re)
+        raise ValueError(retired)
     # 2611230963 甲：主控名单校验——名单外的名字登记成主控一律拒绝并留事件；
     # 主控登记必须带会话号（机器睡眠/离开后的重建链见 heartbeat_agent）
     if role == "orchestrator":
@@ -314,6 +419,9 @@ def heartbeat_agent(
     valid, reason = validate_agent(agent)
     if not valid:
         raise ValueError(reason)
+    retired = _retired_reason(agent)
+    if retired:
+        raise ValueError(retired)
     if session_id:
         _agent_session_hint[agent] = session_id
     with _sessions_lock():
@@ -324,17 +432,34 @@ def heartbeat_agent(
             _recreated_role = ("orchestrator"
                                if role == "orchestrator" and may_orchestrate(agent)
                                else "executor")
+            # 2612230025：查墓碑回填摘要（清理/注销 pop 前落的 {session_id, role, current_task}）并销墓碑。
+            # 墓碑里的角色是记录被移除时的事实：主控角色只在名单内才恢复（防降级也防越权）；
+            # 回填的会话号也进 _agent_session_hint（陷阱2：hint 由本分支维护，cleanup 不清它）。
+            _tomb = _take_tombstone(agent, session_id)
+            _backfill_task = ""
+            if _tomb:
+                if _tomb["session_id"] and not session_id:
+                    session_id = _tomb["session_id"]
+                if _tomb["role"] == "orchestrator" and may_orchestrate(agent):
+                    _recreated_role = "orchestrator"
+                _backfill_task = _tomb["current_task"]
             sessions[agent] = {
                 "agent": agent,
                 "role": _recreated_role,
                 "session_id": session_id or "",
                 "started": now_iso(),
             }
+            if _backfill_task:
+                sessions[agent]["current_task"] = _backfill_task
+            if session_id:
+                _agent_session_hint[agent] = session_id
             try:
                 append_event(agent, "presence_recreated",
                              detail=f"心跳重建在场记录: role={_recreated_role}"
                                     f"（申请 role={role or '未带'}）"
-                                    f" session_id={'有' if session_id else '无'}")
+                                    f" session_id={'有' if session_id else '无'}"
+                                    + (f" 墓碑回填 role={_tomb['role'] or '-'} task={'有' if _backfill_task else '无'}"
+                                       if _tomb else " 墓碑=无"))
             except Exception as _pe:  # noqa: BLE001 — 事件留痕失败不影响心跳
                 logger.warning(f"[presence] presence_recreated 事件留痕失败: {_pe}")
         entry = sessions[agent]
@@ -345,18 +470,6 @@ def heartbeat_agent(
         if context_pct is not None:
             entry["context_pct"] = context_pct
         save_sessions(sessions)
-    return sessions
-
-
-def unregister_agent(agent: str) -> Dict[str, Any]:
-    """Agent 退出在场景（done/收工时调用）。"""
-    with _sessions_lock():
-        sessions = load_sessions()
-        if agent in sessions:
-            del sessions[agent]
-            save_sessions(sessions)
-            logger.info(f"[presence] unregister: {agent}")
-    _agent_session_hint.pop(agent, None)
     return sessions
 
 
@@ -975,9 +1088,19 @@ def cleanup_stale_sessions() -> int:
     if to_remove:
         with _sessions_lock():
             sessions = load_sessions()
+            _tombs: Dict[str, Dict[str, Any]] = {}
             for name in to_remove:
-                sessions.pop(name, None)
+                entry = sessions.pop(name, None)
+                if entry is not None:
+                    # 2612230025：pop 前把摘要留住——之后带合法身份的 answer 事件可按墓碑复活并回填
+                    _tombs[name] = {"session_id": entry.get("session_id", ""),
+                                    "role": entry.get("role", ""),
+                                    "current_task": entry.get("current_task", "")}
             save_sessions(sessions)
+            try:
+                _write_tombstones_locked(_tombs)   # 同一临界区：清理-复活竞态里墓碑一定先于事件落盘
+            except Exception as _te:  # noqa: BLE001 — 墓碑写失败不影响清理主链（最坏=不能复活，回到改造前）
+                logger.warning(f"[presence] 墓碑写入失败(不阻断清理): {_te}")
         for name in to_remove:
             append_event(name, "cleanup", detail=f"stale 会话自动清理（{STALE_REMOVE_THRESHOLD}s 无心跳）")
         logger.info(f"[presence] 清理 {len(to_remove)} 个 stale 会话: {to_remove}")
@@ -1035,8 +1158,16 @@ def unregister_agent(
                         f"{STALE_REMOVE_THRESHOLD}s），注销在场会话需 session_id 自证或 force=true"
                     ),
                 }
+        # 2612230025：pop 前把摘要留住（墓碑）——注销后带合法身份的 answer 事件可复活并回填
+        _tomb = {"session_id": entry.get("session_id", ""),
+                 "role": entry.get("role", ""),
+                 "current_task": entry.get("current_task", "")}
         sessions.pop(agent, None)
         save_sessions(sessions)
+        try:
+            _write_tombstones_locked({agent: _tomb})   # 同一临界区
+        except Exception as _te:  # noqa: BLE001 — 墓碑写失败不影响注销主链（最坏=不能复活）
+            logger.warning(f"[presence] 墓碑写入失败(不阻断注销): {_te}")
     _agent_session_hint.pop(agent, None)
     # 事件写在锁外（与 cleanup_stale_sessions 同模式）
     append_event(agent, "cleanup", detail=f"主动注销: {reason or '未注明原因'}")

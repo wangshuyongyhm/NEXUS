@@ -9,9 +9,11 @@ relates/provenance 四种边），把 superseded_by 确定性回填成 supersede
 提供一跳查询。
 
 在链路哪一环：位于"写入层（supersede 软废弃）"与"检索层（search.py）"之间——
-写入层只写 knowledge.superseded_by 列（不动它，本模块只读），回填把列翻译成
-边表；检索链命中旧经验时调 one_hop 沿边一跳找到新版，附给用户"这条已有新版"
-的指引。
+写入层取代旧条目时写 knowledge.superseded_by 列，并在同一个事务里经本模块的
+record_supersedes_edge 写一条取代边（任务 2612121932 起如此；从前只写列）；
+回填只补早先缺的边。检索链命中旧经验时按旧条目现在「被谁取代」的那一栏给
+"这条已有新版"的指引（superseded_guidance_in_batch，任务 2612121932 起；
+边表只作对账与图查询用）。
 
 和谁交互：search.py（一跳扩展读边表）、tests/test_relation_graph.py（幂等/
 对账/方向语义守卫）、1457（Obsidian 展示层导出，下一单）。
@@ -256,6 +258,55 @@ def one_hop_in_batch(conn, kb_ids: list, rel_type: str = "supersedes") -> dict:
             if dst_id not in out:
                 out[dst_id] = {"id": src_id, "title": title}
         return out
+
+
+def superseded_guidance_in_batch(conn, kb_ids: list) -> dict:
+    """批量新版指引：一次 SQL 查一批 id 里「现在被谁取代」的旧条目（任务 2612121932）。
+
+    以 knowledge.superseded_by 列现在的值为准，边表只作对账与图查询用：没有取代边的、
+    边已过时的（旧条目后来被恢复或改指别的新版）、只在全文轨命中的，一处逻辑盖住；
+    指向自己的行（superseded_by = id，探针与监控写进去的机器行）不返回。
+    返回 {旧条目号: {"id": 新版号, "title": 新版标题}}，与 one_hop_in_batch 同形。
+    """
+    if not kb_ids:
+        return {}
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT k.id, k.superseded_by, n.title
+            FROM knowledge k
+            LEFT JOIN knowledge n ON n.id = k.superseded_by
+            WHERE k.id = ANY(%s)
+              AND k.superseded_by IS NOT NULL
+              AND k.superseded_by != k.id
+            """,
+            (list(kb_ids),),
+        )
+        return {old_id: {"id": new_id, "title": title or ""}
+                for old_id, new_id, title in cur.fetchall()}
+
+
+def record_supersedes_edge(cur, new_id: int, old_id: int,
+                           created_by: str = "knowledge-write",
+                           evidence: str = "write api: supersede") -> bool:
+    """只认游标的取代边写入（任务 2612121932）：给写入接口在自己的事务里调。
+
+    方向照模块头的约定：src=新版本、dst=旧版本。幂等：边已存在就什么都不做（不报错、不重复）；
+    指向自己的不写、返回 False。不提交事务、不切自动提交、不建表——那些归调用方管
+    （写入接口把它放在存档点里：边表出问题时退回存档点，知识的写入照常提交）。
+    返回 True=这次写进去了，False=已存在或自指。
+    """
+    if new_id == old_id:
+        return False
+    cur.execute(
+        """
+        INSERT INTO knowledge_relation (src_id, dst_id, rel_type, evidence, created_by)
+        VALUES (%s, %s, 'supersedes', %s, %s)
+        ON CONFLICT (src_id, dst_id, rel_type) DO NOTHING
+        """,
+        (new_id, old_id, evidence, created_by[:32]),
+    )
+    return cur.rowcount > 0
 
 
 # ---------------------------------------------------------------------------

@@ -771,6 +771,19 @@ def main():
     _start_session_heartbeat_patrol()
     _start_gate_rollup()  # T657 修1: gate 事件小时级聚合 rollup
 
+    # 2612300112：在场投影——台账里的在途单决定执行者的在场状态（真源在 dispatchd）
+    try:
+        dispatchd.start_presence_projection_thread()
+    except Exception as e:  # noqa: BLE001 — 投影起不来不拦服务启动，派单与回调照常
+        logger.error("[presence-projection] 投影线程启动失败: %s", e)
+
+    # 2612300118：Escalation 2.0——升级 dispatcher 线程（盯没人确认的 ticket：到点换同伴 / 邮件用户 / 判死）
+    try:
+        from nexusos_xdr import escalation_dispatcher
+        escalation_dispatcher.start_escalation_dispatcher_thread()
+    except Exception:  # noqa: BLE001 — dispatcher 起不来不拦服务启动，派单与回调照常
+        logger.exception("[escalation-dispatcher] 线程启动失败")
+
     # Task604 (#57 批次③): presence 域路由显式注册（必须在 mcp.run 监听前——
     # FastMCP 装饰注册需发生在 uvicorn 启动前；幂等性：main() 只执行一次）
     _presence_register_routes(mcp, issue_search_cred=_issue_search_cred)

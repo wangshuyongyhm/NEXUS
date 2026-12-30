@@ -17,13 +17,19 @@ from nexusos_xdr.proc_origin import wrap as _origin_wrap
       避免子包反向 import。
 """
 import logging
-from typing import Any, Callable, Dict, Optional
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, wait as _wait_futures
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional, Set, Tuple
 
 import anyio
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from nexusos_xdr import session_state
+from nexusos_xdr._vault_env import VAULT_ROOT
 
 logger = logging.getLogger("nexusos-xdr.presence")
 
@@ -31,10 +37,196 @@ logger = logging.getLogger("nexusos-xdr.presence")
 _HB_LAST_EVENT: Dict[str, tuple] = {}          # agent → ((status, task), monotonic_ts)
 _HB_MIN_INTERVAL_SEC = 300.0                   # 无变化保底跳间隔：每 agent 日 ≤288 条
 
+# === 任务 2612121018：在线会话静态检索凭据定期续签 ===
+# 阈值按 CRED_TTL_HOURS（24h）半衰期（50% = 12h）推导，留足 12 小时重试余量；
+# 仅通过本地 os.stat 预检，文件新鲜时零 DB 查询；真正续签投递到后台线程池，
+# 不占心跳同步路径，且按 agent 做 single-flight 防并发双签 + 失败 60s 冷却。
+_RENEW_AFTER_RATIO = 0.5
+_RENEW_DEFAULT_TTL_HOURS = 24
+_RENEW_RETRY_COOLDOWN_SEC = 60.0
+_RENEW_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="search-cred-renew")
+_RENEW_LOCK = threading.Lock()
+_RENEW_INFLIGHT: Set[str] = set()
+_RENEW_FAIL_AT: Dict[str, float] = {}
+_RENEW_FUTURES: Set[Any] = set()
+
 # 注入位（register_routes 时绑定；Task639 T3: 参数已改必传——漏传在启动期
 # TypeError fail-fast，而非运行期静默跳过签发。值仍可为 None——register 端点
 # 内 None 守卫（Task639 新③）护显式传 None 场景）
 _issue_search_cred: Optional[Callable[[str, str], Optional[str]]] = None
+
+
+def _resolve_vault_root() -> Path:
+    env_vr = os.environ.get("NEXUS_VAULT_ROOT", "").strip()
+    return Path(env_vr) if env_vr else VAULT_ROOT
+
+
+def _static_search_file(agent: str) -> Path:
+    return _resolve_vault_root() / "05-System" / "Agent" / agent / "search_cred.txt"
+
+
+def _renew_after_seconds() -> float:
+    raw = os.environ.get("NEXUS_SEARCH_CRED_RENEW_SEC", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            logger.warning("[2612121018] NEXUS_SEARCH_CRED_RENEW_SEC=%r 非法，回退默认半衰期", raw)
+    ttl_hours = _RENEW_DEFAULT_TTL_HOURS
+    try:
+        from nexusos_xdr.credential import CRED_TTL_HOURS
+        if float(CRED_TTL_HOURS) > 0:
+            ttl_hours = float(CRED_TTL_HOURS)
+    except Exception as _e:
+        logger.warning("[2612121018] 读取 CRED_TTL_HOURS 失败，回退 24h: %s", type(_e).__name__)
+    return ttl_hours * 3600.0 * _RENEW_AFTER_RATIO
+
+
+def _check_machine_identity(agent: str) -> Tuple[bool, bool]:
+    """返回 (is_machine, import_failed)。机器名单来源与登记/签发同源。"""
+    try:
+        from nexusos_mem.apply_honesty import MACHINE_AGENTS as _MA
+        return (agent.strip().lower() in {n.strip().lower() for n in _MA}), False
+    except Exception as _e:
+        logger.warning("[2611230886] 机器名单导入失败 (agent=%s, err=%s: %s)", agent, type(_e).__name__, _e)
+        return False, True
+
+
+def _renewal_reason(agent: str, now_ts: Optional[float] = None) -> Optional[str]:
+    """纯本地 stat 预检：需要续签返回原因（missing/empty/aged），新鲜返回 None。"""
+    sf = _static_search_file(agent)
+    try:
+        st = sf.stat()
+    except FileNotFoundError:
+        return "missing"
+    except OSError as _e:
+        logger.warning("[2612121018] 静态检索凭据文件 stat 失败 (agent=%s): %s", agent, type(_e).__name__)
+        return None
+    if st.st_size == 0:
+        return "empty"
+    now = time.time() if now_ts is None else now_ts
+    if (now - st.st_mtime) >= _renew_after_seconds():
+        return "aged"
+    return None
+
+
+def _mask_err(exc: Exception) -> str:
+    try:
+        from nexusos_xdr.credential import mask_credential_ref
+        return mask_credential_ref(f"{type(exc).__name__}: {exc}")
+    except Exception:  # silent: 打码辅助不可用时仅输出异常类名，防止带出原文
+        return type(exc).__name__
+
+
+def _run_search_renewal(
+    agent: str,
+    role: str,
+    reason: str,
+    issue_fn: Callable[[str, str], Optional[str]],
+) -> bool:
+    """后台线程池执行续签：沿用机器名单拦截 + 复用既有签发辅助 + 记日志与事件（无凭据值）。"""
+    try:
+        is_machine, import_failed = _check_machine_identity(agent)
+        if is_machine:
+            logger.debug("[2612121018] 机器名单内身份 %s 跳过静态检索凭据续签", agent)
+            return False
+        if import_failed:
+            logger.warning("[2612121018] 机器名单导入失败，身份 %s 拒绝续签静态检索凭据（fail-closed）", agent)
+            with _RENEW_LOCK:
+                _RENEW_FAIL_AT[agent] = time.monotonic()
+            return False
+        cur_reason = _renewal_reason(agent)
+        if cur_reason is None:
+            return False
+        issued = issue_fn(agent, role)
+        if not issued:
+            logger.warning("[2612121018] 静态检索凭据续签未签出（不影响心跳）: agent=%s role=%s reason=%s", agent, role, cur_reason)
+            with _RENEW_LOCK:
+                _RENEW_FAIL_AT[agent] = time.monotonic()
+            return False
+        renewed_at = session_state.now_iso()
+        with _RENEW_LOCK:
+            _RENEW_FAIL_AT.pop(agent, None)
+        logger.info("[2612121018] 静态检索凭据已续签: agent=%s role=%s at=%s reason=%s", agent, role, renewed_at, cur_reason)
+        session_state.emit_system_event(
+            agent,
+            "search_cred_renewed",
+            detail=f"静态检索凭据已续签: agent={agent} at={renewed_at} reason={cur_reason}",
+            extra={"renewed_at": renewed_at, "reason": cur_reason},
+            dedup=False,
+        )
+        return True
+    except Exception as _e:
+        logger.warning("[2612121018] 静态检索凭据续签异常（不影响心跳）: agent=%s err=%s", agent, _mask_err(_e))
+        with _RENEW_LOCK:
+            _RENEW_FAIL_AT[agent] = time.monotonic()
+        return False
+    finally:
+        with _RENEW_LOCK:
+            _RENEW_INFLIGHT.discard(agent)
+
+
+def maybe_schedule_search_renewal(
+    agent: str,
+    role: str = "executor",
+    status: str = "working",
+    issue_fn: Optional[Callable[[str, str], Optional[str]]] = None,
+):
+    """心跳异步续签入口（非阻塞）：文件新鲜直接返回 None；需续签时投递到后台线程池。"""
+    try:
+        if not agent or str(status or "").strip().lower() == "offline":
+            return None
+        fn = issue_fn if issue_fn is not None else _issue_search_cred
+        if fn is None:
+            logger.warning("[2612121018] _issue_search_cred 未注入，跳过续签 (agent=%s)", agent)
+            return None
+        reason = _renewal_reason(agent)
+        if reason is None:
+            return None
+        now_mono = time.monotonic()
+        with _RENEW_LOCK:
+            if agent in _RENEW_INFLIGHT:
+                return None
+            last_fail = _RENEW_FAIL_AT.get(agent)
+            if last_fail is not None and (now_mono - last_fail) < _RENEW_RETRY_COOLDOWN_SEC:
+                return None
+            _RENEW_INFLIGHT.add(agent)
+        try:
+            fut = _RENEW_EXECUTOR.submit(_run_search_renewal, agent, role or "executor", reason, fn)
+        except Exception as _se:
+            with _RENEW_LOCK:
+                _RENEW_INFLIGHT.discard(agent)
+            logger.warning("[2612121018] 提交续签线程池任务失败（不影响心跳）: agent=%s err=%s", agent, _mask_err(_se))
+            return None
+        with _RENEW_LOCK:
+            _RENEW_FUTURES.add(fut)
+        fut.add_done_callback(lambda _f: _discard_renewal_future(_f))
+        return fut
+    except Exception as _e:
+        logger.warning("[2612121018] 心跳续签调度异常（不影响心跳）: agent=%s err=%s", agent, _mask_err(_e))
+        return None
+
+
+def _discard_renewal_future(fut) -> None:
+    with _RENEW_LOCK:
+        _RENEW_FUTURES.discard(fut)
+
+
+def wait_pending_renewals(timeout: float = 5.0) -> None:
+    """等待当前已提交的续签任务结束（单测用，零 sleep）。"""
+    with _RENEW_LOCK:
+        pending = list(_RENEW_FUTURES)
+    if pending:
+        _wait_futures(pending, timeout=timeout)
+
+
+def _reset_renewal_state_for_tests() -> None:
+    with _RENEW_LOCK:
+        _RENEW_INFLIGHT.clear()
+        _RENEW_FAIL_AT.clear()
+        _RENEW_FUTURES.clear()
 
 
 def register_routes(mcp: Any, issue_search_cred: Callable[[str, str], Optional[str]]) -> None:
@@ -139,10 +331,24 @@ async def http_session_register(request: Request) -> JSONResponse:
     except Exception as e:
         logger.exception("HTTP /session/register 异常")
         return JSONResponse({"error": str(e)}, status_code=500)
+    # 任务 2612281021 第③点（用户 12-28 裁定 MEM#152032）：主控注册时响应附待批批复清单——mine=本主控名下、
+    # takeover=还没有认领人且原主控离线的单（在线只解锁不代管，MEM#151790）。主控 init 一眼看到自己该批什么，
+    # 不用去翻广播债。只给 role=orchestrator 算（执行者注册不读台账、不打总线）；算不出给空清单，不阻塞注册。
+    _pending = {"mine": [], "takeover": []}
+    if body.get("role") == "orchestrator":
+        try:
+            from nexusos_xdr.approval_router import pending_approvals_for
+            _pending = pending_approvals_for(agent)
+        except Exception as _pe:  # noqa: BLE001 — 清单算不出不影响注册
+            logger.debug(f"[presence] pending_approvals 计算失败（不阻塞 register）: {_pe}")
+    # 任务 2612251444 第一层：响应里的检索凭据只回尾 4 位掩码——全值回显会被第一反应拼进命令文本、撞凭据类守卫建误单
+    # （MEM#151791）；全值只经 _issue_search_cred 写进 05-System/Agent/<名>/ 下的静态检索凭据文件，封装检索命令从那里读
+    from nexusos_xdr.credential import mask_credential_tail as _mask_tail
     return JSONResponse({
         "ok": True, "agent": agent, "active": list(sessions.keys()),
         "init_context": init_context,
-        **({"search_credential_id": _search_cred} if _search_cred else {}),
+        "pending_approvals": _pending,
+        **({"search_credential_id": _mask_tail(_search_cred)} if _search_cred else {}),
         **({"search_credential_refused": "machine_identity"} if _machine_hit else {}),
     })
 
@@ -236,8 +442,11 @@ async def http_session_heartbeat(request: Request) -> JSONResponse:
                        + ("" if _cur == _prev else "（状态变化即时发）"),
             ):
                 _HB_LAST_EVENT[agent] = (_cur, _now)
-    except Exception:
-        pass  # 事件失败不影响心跳主流程
+    except Exception as _hb_ev_err:
+        logger.debug("[presence] heartbeat 事件落流失败（不影响心跳）: %s", type(_hb_ev_err).__name__)
+    # === 任务 2612121018：长会话静态检索凭据定期续签（线程池异步，不阻塞心跳）===
+    _hb_role = str((sessions.get(agent) or {}).get("role") or "executor")
+    maybe_schedule_search_renewal(agent, _hb_role, status=str(body.get("status", "working")))
     return JSONResponse({"ok": True, "agent": agent, "heartbeat_at": hb_at})
 
 
@@ -277,6 +486,23 @@ async def http_session_event(request: Request) -> JSONResponse:
                 routed = route_broadcast_event(evt)
             except Exception as exc:
                 logger.warning("[session/event] broadcast route 失败: %s", exc)
+        # 2612230025：answer 事件=存活证据——刷一次心跳，让被 900s 清理/注销移除的在場记录按墓碑复活
+        # （heartbeat_agent 的重建分支回填 role/current_task/session_id，事件写 presence_recreated）。
+        # 🔴 绝不写 type=init：观测层 check_gate_grace.sh 按 init 配对 init gate，误触=900s 窗内告警。
+        # ValueError（非法名/退役名）吞掉：事件已落流，在场不复活，也不拒这次事件（对齐 /session/heartbeat 的 400 语义）。
+        if event_type == "answer":
+            try:
+                session_state.heartbeat_agent(
+                    agent,
+                    status="working",
+                    current_task=body.get("current_task", ""),
+                    session_id=body.get("session_id", ""),
+                    role=body.get("role", ""),
+                )
+            except ValueError:
+                pass  # silent: 退役名/非法名不复活，事件主流程照走
+            except Exception as _rv_err:  # noqa: BLE001 — 复活失败不影响事件主流程
+                logger.warning("[session/event] answer 复活心跳失败: %s", type(_rv_err).__name__)
         return evt, routed
     try:
         evt, routed = await anyio.to_thread.run_sync(_event_sync)

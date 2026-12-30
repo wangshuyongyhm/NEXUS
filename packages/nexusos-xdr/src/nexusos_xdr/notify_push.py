@@ -39,10 +39,14 @@ TG 可插拔备用 + xdr alert 事件兜底。本单只做消息发出侧——�
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
+import logging
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -65,6 +69,12 @@ L2_WINDOW_SEC = 30 * 60          # L2 防抖窗（2611192105：到期只转日�
 SILENCE_START, SILENCE_END = 23, 8   # 23:00-08:00（本地时间，陷阱 6）
 BACKOFF_SCHEDULE = (60, 300, 900)    # 指数退避 1m/5m/15m（单测 monkeypatch 置 0）
 MSG_TTL_HOURS = 24               # 回复有效期
+
+# 2612111845 测试闸：跑在 pytest 之下的进程不许真发推送、不许往运行中的总线写留痕。
+# 起因：用例把 push 换成了替身，但替身在测试收尾时撤掉，晚一步才跑到的线程调到的是真函数，
+# 今天向用户手机真推了「需你决定：炸2」；留痕函数也不经替身，每跑一遍就往总线写一批假送达。
+TEST_GUARD_ALLOW_ENV = "NEXUS_PUSH_LIVE_SELFTEST"   # 有意做真实自测时设 1 放行（平时没人设）
+TEST_GUARD_REASON = "test_guard: 测试进程不真发（pytest 之下且没有 NEXUS_PUSH_LIVE_SELFTEST=1）"
 
 # ── 即时档触发词（2611192105 §A：事件重要性判定，非时间窗）──
 FUNDS_RE = re.compile(r"下单|成交|资金|买卖")            # ② 资金交易
@@ -326,8 +336,16 @@ def _redact_email(text: str) -> str:
 
 
 # ── 回信接收指引（2611192240 §F）：每封外发邮件尾部统一追加 ──
-REPLY_FOOTER = ("\n\n——\n本邮件可直接回复：写指令内容（如「2611192240 按A」或「APPROVE」），"
-                "系统每 5 分钟收一次并自动转达对应 Agent。")
+# 2611270087：页脚也把中文回法写出来（「同意 编号」/「拒绝 编号」，中文必须带编号）；
+# 页脚任何一行都不能以决定词开头（APPROVE / REJECT / 同意 / 批准 / 拒绝 / 不同意），
+# 否则「需你决定」邮件一旦被当成回信就等于自己批准了自己（2611270068 的教训，中文同理）。
+# 2611270068：页脚不能有以 APPROVE / REJECT 开头的行（理由同 sensitive_ops_guard._build_mail）；
+# 「需你决定」的申请要带编号才批准得了，所以两种邮件的回法分开说。
+REPLY_FOOTER = ("\n\n——\n本邮件可直接回复，系统每 5 分钟收一次回信并自动转达对应 Agent。两种邮件的回法不同：\n"
+                "· 任务请示：回复要它照做的内容（如「2611192240 按A」或「APPROVE」）。\n"
+                "· 「需你决定」的申请：照正文里给的那一整行原样回复，也就是带申请编号的 APPROVE 或 REJECT，"
+                "中文写成「同意 编号」或「拒绝 编号」也认（中文必须带编号，不带不算决定）；"
+                "只回一个词批准不了任何申请。")
 
 # 2611230844：系统外发邮件的来源标记——收件箱=发件箱，入站桥（email_inbound.classify_inbound）
 # 见此头一律归档，不当用户回信指令。头名/值与 email_inbound 的同名常量必须一致。
@@ -419,11 +437,89 @@ L2_CHANNEL_ORDER = ("email", "serverchan", "telegram")   # L2 清单/晨报专�
 # 队列持久化（L2 防抖窗 + L3 记录 + 日报缓存）
 # ═══════════════════════════════════════════════════════════════════
 
-def _queue_load(path: Path = QUEUE_FILE) -> dict:
+# ── 队列文件并发安全（2612300103 P4）────────────────────────────────────────
+# push_queue.json 被四个进程共写（守卫出站子进程 / 审批路由器 tick / master-pulse / push 自身）。原实现
+# 两处会清零待批项：①write_text 截断重写无锁——读者可能读到半截 JSON；②_queue_load 把半截/损坏一律
+# 回空默认——读到空默认的进程下一次 save 就把别人的待批项全抹掉。
+# 现在：_queue_lock 跨整个 load→改→save 周期（进程间 fcntl.flock、进程内 RLock、同线程可重入；锁文件
+# push_queue.json.lock 留在状态文件旁、永不删除——删锁文件本身会竞态）；_queue_save 锁内写同目录临时文件
+# →fsync→os.replace 原子换入；_queue_load 只对「不存在 / 空文件」回初始化默认，非空却解析不了的一律告警
+# 并登记损坏——损坏期间 _queue_save 拒绝覆盖（防清零），文件修好后下一次 load 成功自动解禁。
+# push()/daily_digest() 持旧快照跨长退避的丢失更新不在本单（改造大，取舍见任务报告）。
+_QUEUE_CORRUPT: set = set()      # 判过损坏的队列文件（绝对路径）：save 拒写，直到某次 load 成功
+_QUEUE_LOCKS: dict = {}          # 绝对路径 -> [RLock, fd, 深度]：线程间互斥 + 同线程重入计数
+_QUEUE_LOCKS_GUARD = threading.Lock()
+
+
+class QueueCorruptError(RuntimeError):
+    """队列文件非空却解析不了：_queue_load(strict=True) 抛出；非 strict 只告警并拒绝落盘。"""
+
+
+def _queue_default() -> dict:
+    return {"l2_window": None, "l2_items": [], "digest_items": [], "l3_log": []}
+
+
+@contextlib.contextmanager
+def _queue_lock(path: Path):
+    """队列文件的读改写锁。进程间 fcntl.flock（进程死亡内核自动释放，不留残锁）；进程内线程间 RLock。
+    同线程重入不再取 flock——对同一文件再开一个 fd 做 LOCK_EX 会自己锁死自己，所以按深度只在最外层取。"""
+    key = os.path.abspath(str(path))
+    with _QUEUE_LOCKS_GUARD:
+        ent = _QUEUE_LOCKS.setdefault(key, [threading.RLock(), None, 0])
+    with ent[0]:
+        if ent[2] == 0:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except BaseException:   # silent: 只负责关掉刚开的 fd，异常原样上抛给调用方
+                os.close(fd)
+                raise
+            ent[1] = fd
+        ent[2] += 1
+        try:
+            yield
+        finally:
+            ent[2] -= 1
+            if ent[2] == 0:
+                try:
+                    fcntl.flock(ent[1], fcntl.LOCK_UN)
+                finally:
+                    os.close(ent[1])
+                    ent[1] = None
+
+
+def _queue_load(path: Path = QUEUE_FILE, *, strict: bool = False) -> dict:
+    """读队列。不存在 / 空文件 → 初始化默认；非空却解析不了 → stderr + xdr alert 告警并登记损坏，
+    strict=True 抛 QueueCorruptError，否则回一个只给本次内存用的默认（_queue_save 拒绝把它写回，
+    所以 push 的告警照发、待批项不会被抹）。半截 JSON 是旧 write_text 截断重写的产物，写侧已原子换入，
+    再遇到就是真损坏——不能回空覆盖。"""
+    path = Path(path)
+    key = os.path.abspath(str(path))
     try:
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"l2_window": None, "l2_items": [], "digest_items": [], "l3_log": []}
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:   # silent: 不存在＝首次初始化，正常路径
+        _QUEUE_CORRUPT.discard(key)
+        return _queue_default()
+    except OSError as e:        # silent: stderr 是本模块的诊断通道（无 logger）
+        print(f"[notify_push] 队列文件读不了（{path}）: {e}", file=sys.stderr)
+        return _queue_default()
+    if not raw.strip():
+        _QUEUE_CORRUPT.discard(key)
+        return _queue_default()
+    try:
+        state = json.loads(raw)
+        if not isinstance(state, dict):
+            raise ValueError(f"顶层不是对象而是 {type(state).__name__}")
+    except ValueError as e:     # silent: 已 stderr + xdr alert 双通道告警，本模块不用 logger
+        _QUEUE_CORRUPT.add(key)
+        msg = f"队列文件损坏（{path}）: {e}；已拒绝覆盖写以防清零待批项，修好后自动恢复"
+        print(f"[notify_push] {msg}", file=sys.stderr)
+        if strict:
+            raise QueueCorruptError(msg) from e
+        _xdr_alert(f"[notify_push] {msg}")
+        return _queue_default()
+    _QUEUE_CORRUPT.discard(key)
     # 旧队列迁移（2611192105）：晨报缓存 silent_items 并入日报缓存，一次性幂等
     legacy = state.pop("silent_items", None)
     if legacy:
@@ -433,14 +529,102 @@ def _queue_load(path: Path = QUEUE_FILE) -> dict:
 
 
 def _queue_save(state: dict, path: Path = QUEUE_FILE) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+    """原子写：锁内写同目录临时文件 → fsync → os.replace 换入，读者只会看到完整的旧文件或新文件。
+    文件曾被判损坏时拒绝覆盖（防清零），直到某次 _queue_load 成功解禁。"""
+    path = Path(path)
+    if os.path.abspath(str(path)) in _QUEUE_CORRUPT:
+        print(f"[notify_push] 队列文件曾判损坏，拒绝覆盖写（{path}）", file=sys.stderr)
+        return
+    with _queue_lock(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(state, ensure_ascii=False, indent=1))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
 
 
 def _in_silence(now=None) -> bool:
     """静默时段 23:00-08:00（本地时间，陷阱 6）。"""
     lt = time.localtime(now if now is not None else time.time())
     return lt.tm_hour >= SILENCE_START or lt.tm_hour < SILENCE_END
+
+
+# ── 审批摘要池（任务 2612181233 G 组，用户 00:33 立项）────────────────────────────
+# 守卫审批邮件原来在出站子进程里直接 deliver() 即时发——12-21 晚 18 条积压变成邮件轰炸（用户 00:28 介入清理）。
+# 改成：守卫侧 queue_approval() 只进池（push_queue.json 的 approval_items），审批路由器每轮 tick 调
+# flush_approval_digest()：距首条 ≥ 窗口（缺省 30min）且不在审批静默时段（23:00–07:00，B14 精神；告警类自己的
+# 23–08 静默不动）才发一封合并摘要；prod_ops 类可配即时单发（APPROVAL_IMMEDIATE_RULES）。
+# 本段只管审批类；push()/deliver() 的告警类通道一行不动。
+APPROVAL_DIGEST_WINDOW_SEC = int(os.environ.get("NEXUS_APPROVAL_DIGEST_WINDOW_SEC", "1800"))
+APPROVAL_SILENCE = (int(os.environ.get("NEXUS_APPROVAL_SILENCE_START", "23")),
+                    int(os.environ.get("NEXUS_APPROVAL_SILENCE_END", "7")))
+APPROVAL_IMMEDIATE_RULES = tuple(x.strip() for x in os.environ.get("NEXUS_APPROVAL_IMMEDIATE_RULES", "prod_ops").split(",") if x.strip())
+
+
+def _approval_in_silence(now=None) -> bool:
+    """审批类的静默时段 23:00–07:00（与告警类的 23–08 分开：审批深夜只进池，不发也不催）。"""
+    lt = time.localtime(now if now is not None else time.time())
+    start, end = APPROVAL_SILENCE
+    return lt.tm_hour >= start or lt.tm_hour < end
+
+
+def queue_approval(title: str, body: str, req_id: str, rule: str, immediate: bool = False,
+                   now: float = None, queue_path: Path = None) -> str:
+    """审批类进摘要池（同一 req_id 只进一次）。返回 queued | queued_silent | sent N | deliver_failed …。
+    immediate=True 或规则在 APPROVAL_IMMEDIATE_RULES 里且不在静默时段 → 立刻发一封（force）。"""
+    now = time.time() if now is None else now
+    queue_path = queue_path or QUEUE_FILE
+    immediate = bool(immediate or rule in APPROVAL_IMMEDIATE_RULES)
+    with _queue_lock(queue_path):   # 2612300103：load→append→save 整段持锁，两进程同时进池不丢条
+        state = _queue_load(queue_path)
+        items = state.setdefault("approval_items", [])
+        if not any((it or {}).get("req_id") == req_id for it in items):
+            items.append({"req_id": req_id, "rule": rule, "title": title, "body": body, "ts": now, "immediate": immediate})
+            if not state.get("approval_first_at"):
+                state["approval_first_at"] = now
+            _queue_save(state, queue_path)
+    if immediate and not _approval_in_silence(now):
+        return flush_approval_digest(now=now, force=True, queue_path=queue_path)
+    return "queued_silent" if immediate else "queued"
+
+
+def flush_approval_digest(now: float = None, force: bool = False, queue_path: Path = None) -> str:
+    """发一封合并摘要：距首条 ≥ 窗口 且 不在静默时段（force 跳过两者）。
+    返回 sent N | skipped:silence | skipped:window | empty | deliver_failed …。回复格式沿用守卫单封的
+    APPROVE/REJECT 整行（email_inbound 的回信解析不变：一封回信可批多条）。"""
+    now = time.time() if now is None else now
+    queue_path = queue_path or QUEUE_FILE
+    with _queue_lock(queue_path):   # 2612300103：只在读快照时持锁；发信不持锁（一封 SMTP 不该卡住进池的人）
+        state = _queue_load(queue_path)
+        items = list(state.get("approval_items") or [])
+        if not items:
+            return "empty"
+        first_at = float(state.get("approval_first_at") or (items[0] or {}).get("ts") or now)
+        if not force:
+            if _approval_in_silence(now):
+                return "skipped:silence"
+            if now - first_at < APPROVAL_DIGEST_WINDOW_SEC:
+                return "skipped:window"
+    lines = [f" {it.get('req_id')}（{it.get('rule')}）{str(it.get('body') or '')[:160]}" for it in items]
+    body = ("【审批摘要】以下申请等你决定（一封合并，不再逐条轰炸）：\n" + "\n".join(lines)
+            + "\n\n【怎么回复】直接回复这封邮件，正文里照抄整行，编号别改：\n"
+            + "\n".join(f" 同意这一次：APPROVE {it.get('req_id')}　拒绝：REJECT {it.get('req_id')}" for it in items)
+            + "\n\n【不回复会怎样】命令类 24 小时后自动作废（审计留痕），编辑类保留等你。系统约 5 分钟收一次回信。")
+    result = deliver(f"[需你决定] 审批摘要：{len(items)} 条待定", body, order=L2_CHANNEL_ORDER)
+    ok = bool((result or {}).get("delivered"))
+    if ok:
+        with _queue_lock(queue_path):   # 重读合并：只摘掉本次真发出去的那几条，发信期间新进池的申请留下
+            state = _queue_load(queue_path)
+            sent_ids = {(it or {}).get("req_id") for it in items}
+            remaining = [it for it in (state.get("approval_items") or [])
+                         if (it or {}).get("req_id") not in sent_ids]
+            state["approval_items"] = remaining
+            state["approval_first_at"] = ((remaining[0] or {}).get("ts") or now) if remaining else None
+            state["approval_last_flush"] = {"at": now, "count": len(items), "result": str(result)[:80]}
+            _queue_save(state, queue_path)
+    return f"sent {len(items)}" if ok else f"deliver_failed {str(result)[:60]}"
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -563,7 +747,11 @@ def _xdr_alert(detail: str) -> bool:
     不允许静默丢待决——本函数自身失败也打印 stderr（最终可见性）。
     Task1568 (1564 池建议①): 前置注册态自查——agent 未注册/失效时不再 400 盲推，
     降级用 nexus-monitor（注册名，Bug11 惯例）+ detail 前缀归因。
+    2612111845：测试进程里这道兜底也不打总线（它本身就是一次对运行中总线的写）。
     """
+    if test_guard_reason():
+        print(f"[notify_push] {TEST_GUARD_REASON}：xdr alert 兜底不上报", file=sys.stderr)
+        return False
     agent = "notify_push"
     try:
         import sys as _sys
@@ -608,7 +796,10 @@ def _emit_push_delivered(result: dict, title: str) -> None:
     与 push_queue.last_flush_result 同源数据入流（deliver() 返回值原样拆字段）；
     fire-and-forget：事件失败不影响投递主链（不丢消息铁律 > 观测完整性）。
     agent=notify_push（注册名，AGENT_REGISTRY 实证在册）。
+    2612111845：测试进程里不上报——通道是替身时这条留痕照旧往运行中的总线写假送达事件。
     """
+    if test_guard_reason():
+        return
     try:
         import sys as _sys
         _sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -627,18 +818,52 @@ def _emit_push_delivered(result: dict, title: str) -> None:
         pass  # 观测失败绝不影响投递结果返回
 
 
+def _under_pytest() -> bool:
+    """这个进程是不是跑在 pytest 之下（测试闸的判定，2612111845）。
+
+    两条判据任一成立即算：环境变量 PYTEST_CURRENT_TEST 非空，或 pytest 已经加载进模块表。
+    第二条是给线程准备的：测试收尾之后才跑到推送的线程，那时 PYTEST_CURRENT_TEST 已经清空，
+    但 pytest 模块在这个进程里一直都在。
+    放行开关 NEXUS_PUSH_LIVE_SELFTEST=1 时判为「不在 pytest 之下」——那是给有意做真实自测
+    的人用的，平时没人设。
+    """
+    if os.environ.get(TEST_GUARD_ALLOW_ENV, "").strip() == "1":
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    return "pytest" in sys.modules
+
+
+def test_guard_reason():
+    """测试闸生效时返回「没发」的原因（一个带 test_guard 字样的字符串），否则返回 None。
+
+    生效条件见 _under_pytest。用例可以把它或 _under_pytest 换成替身来做对照组。
+    """
+    return TEST_GUARD_REASON if _under_pytest() else None
+
+
 def deliver(title: str, desp: str, order: tuple = None) -> dict:
     """带降级链的投递：order 逐通道，单通道内退避×BACKOFF_SCHEDULE。
 
     order=None 用 CHANNEL_ORDER（L1 语义——Server酱主用）；L2 清单/晨报
     传 L2_CHANNEL_ORDER（Email 主用）。返回 {"delivered", "channel",
     "fallback_alert", "errors"}。
+    2612111845 测试闸：跑在 pytest 之下且没有放行时，真实通道类一律不联网（替身通道
+    照常——它们本来就不联网），兜底告警与投递留痕也不打总线；返回里带 guarded=True
+    与原因。这是三个通道与终态推送的必经之处，闸只加在这一处。
     """
     errors = []
+    _guard = test_guard_reason()
     for chan_name in (order or CHANNEL_ORDER):
         chan = REGISTRY[chan_name]()
         if not chan.available():
             errors.append(f"{chan_name}: disabled")
+            continue
+        if _guard and type(chan) in REGISTRY.values():
+            # 测试进程里碰到真实通道类：不联网、不重试，记一笔原因就换下一个
+            print(f"[notify_push] ⚠️ {TEST_GUARD_REASON}：通道 {chan_name} 没发（标题：{title[:40]}）",
+                  file=sys.stderr)
+            errors.append(f"{chan_name}: {_guard}")
             continue
         attempt_errors = []
         for attempt in range(len(BACKOFF_SCHEDULE) + 1):
@@ -656,6 +881,11 @@ def deliver(title: str, desp: str, order: tuple = None) -> dict:
             if attempt < len(BACKOFF_SCHEDULE):
                 _sleep(BACKOFF_SCHEDULE[attempt])
         errors.extend(attempt_errors)
+    if _guard and any(TEST_GUARD_REASON in e for e in errors):
+        # 测试闸拦下的：不退避、不打兜底告警（那也是一次对总线的写），如实返回没发
+        _r_guard = {"delivered": False, "channel": None, "fallback_alert": False,
+                    "errors": errors, "guarded": True, "reason": _guard}
+        return _r_guard
     # 双通道全败 → xdr alert 兜底（不静默丢）
     fallback = _xdr_alert(f"notify_push 双通道全败: {title} | " + " ; ".join(errors[-3:]))
     _r_fail = {"delivered": False, "channel": None,
@@ -729,6 +959,10 @@ def push(level: str, title: str, body: str, options=None,
             state.setdefault("immediate_log", []).append(
                 {"msg_id": msg_id, "title": title, "kind": kind, "ts": time.time()})
             _queue_save(state, queue_path)
+            if result.get("guarded"):
+                # 2612111845：测试闸拦下的——如实报「没发」，不冒充投递失败
+                return {"status": "not_sent", "msg_id": msg_id, "kind": kind, "deliver": result,
+                        "reason": result.get("reason")}
             return {"status": "sent" if result["delivered"] else "fallback",
                     "msg_id": msg_id, "kind": kind, "deliver": result}
 
@@ -749,6 +983,203 @@ def push(level: str, title: str, body: str, options=None,
                 "note": f"L2 防抖窗 {L2_WINDOW_SEC // 60}min，到期转 17:30 日报（不发邮件）"}
     finally:
         pass
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 2612111843 第一件：任务进终态给主控发一条推送
+# ═══════════════════════════════════════════════════════════════════
+# 为什么要有它：巡检写完终态只会往台账里的通知地址发，真实任务那个字段都是空的——
+# 终态从来没有发出去过；回调那一侧只有「需要决策」才推。12-07 凌晨一张单四个半小时
+# 没人接管，真因是主控与执行者共用一份模型额度，主控自己的通道会一起失效（MEM#138089）。
+# 所以终态要走一条不经过主控模型的通道：这里用现成的 push()。
+# 入口是 terminal_push_hook——总线启动时登记成「进入终态」钩子（task_state.update_status
+# 写完终态后在锁外调它）；巡检、回调、派单硬拦写进来的终态都从那一个口过。
+
+TERMINAL_PUSH_SWITCH = "NEXUS_TERMINAL_PUSH"             # 总开关："0" 关，默认开
+TERMINAL_PUSH_LIMIT = "NEXUS_TERMINAL_PUSH_DAILY_LIMIT"  # 按派单方计的日上限
+TERMINAL_PUSH_STATE = "NEXUS_TERMINAL_PUSH_STATE_FILE"   # 日限计数文件（测试指到临时文件）
+TERMINAL_PUSH_SYNC = "NEXUS_TERMINAL_PUSH_SYNC"          # "1" = 不起线程、原地发（测试用）
+# 默认 20：与「需要决策」推送的日限（NEXUS_ND_DAILY_LIMIT 默认 20）同一个量级。
+# 上周真实任务 204 张、一周约合一天 30 张，分摊到几个派单方；20 够平时用，
+# 又能在派单失控制造出一串失败单时把噪音拦住——超出的不推，台账如实记成未发。
+DEFAULT_TERMINAL_PUSH_DAILY_LIMIT = 20
+
+_terminal_push_lock = threading.Lock()   # 日限计数文件的读改写（多个终态线程并发）
+_terminal_push_logger = logging.getLogger("nexusos-xdr.mcp")
+
+
+def terminal_push_enabled() -> bool:
+    """总开关：NEXUS_TERMINAL_PUSH，默认开，写 0 才关。"""
+    return str(os.environ.get(TERMINAL_PUSH_SWITCH, "1")).strip() != "0"
+
+
+def terminal_push_daily_limit() -> int:
+    """按派单方计的日上限（环境变量可调；坏了或写得不合理按默认值）。"""
+    try:
+        n = int(str(os.environ.get(TERMINAL_PUSH_LIMIT, "")).strip())
+    except ValueError:
+        return DEFAULT_TERMINAL_PUSH_DAILY_LIMIT
+    return n if n > 0 else DEFAULT_TERMINAL_PUSH_DAILY_LIMIT
+
+
+def _terminal_push_state_path() -> Path:
+    env = str(os.environ.get(TERMINAL_PUSH_STATE, "")).strip()
+    return Path(env) if env else NOTIFY_DIR / "terminal_push_state.json"
+
+
+def _terminal_push_take_quota(caller: str, limit: int, state_path=None) -> bool:
+    """按派单方计的日限：今天这个派单方还没到上限就记一笔、返回 True；到了返回 False。
+
+    跨天自然清零。文件读写失败时放行（限流是护栏，坏了不该把推送整个闷掉）。
+    """
+    path = Path(state_path) if state_path else _terminal_push_state_path()
+    today = time.strftime("%Y-%m-%d")
+    with _terminal_push_lock:
+        try:
+            state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            if not isinstance(state, dict) or state.get("day") != today:
+                state = {"day": today, "counts": {}}
+            counts = state.setdefault("counts", {})
+            used = int(counts.get(caller, 0) or 0)
+            if used >= limit:
+                return False
+            counts[caller] = used + 1
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+            return True
+        except Exception as e:  # noqa: BLE001 — 计数文件读写失败：放行并留痕
+            _terminal_push_logger.warning(f"[2612111843] 终态推送计数文件读写失败（按未超限放行）: {e}")
+            return True
+
+
+def build_terminal_message(state: dict, prev_status: str) -> dict:
+    """拼终态推送的标题与内容（只拼不读写，测试直接调）。
+
+    一行字（line）说清：谁的名单下的哪个任务、执行者是谁、终态与结束原因、摘要前几十个字、
+    结束时间。判失败或超时之后因交卷迁回完成的，开头写明「已回到待验收」。
+    body 是不含摘要片段的那一半——即时档的触发词按标题加正文判，别让摘要里的字
+    （比如任务本来就在处理「删除」）把这条推送误判成别的类别；摘要放进 evidence.what。
+    """
+    status = str(state.get("status") or "?")
+    reason = str(state.get("end_reason") or "unknown")
+    caller = str(state.get("caller") or "").strip() or "（无派单方）"
+    callee = str(state.get("callee") or "?")
+    tid = str(state.get("task_id") or "?")
+    result = state.get("result") if isinstance(state.get("result"), dict) else {}
+    lines = str(result.get("summary") or state.get("error") or "").strip().splitlines()
+    snippet = (lines[0] if lines else "")[:40] or "（无摘要）"
+    finished_txt = "?"
+    try:
+        import datetime as _dt
+        finished_txt = _dt.datetime.fromisoformat(
+            str(state.get("finished")).replace("Z", "+00:00")).astimezone().strftime("%m-%d %H:%M")
+    except Exception:  # noqa: BLE001 — 结束时间读不出来就写问号，不为此发不出
+        pass
+    reopened = prev_status in ("FAILED", "TIMEOUT") and status == "DONE"
+    head = "已回到待验收" if reopened else "任务终态"
+    body = f"{caller} 名下 {tid}（执行者 {callee}）→ {status}/{reason}"
+    line = f"{head}：{body}｜{snippet}｜{finished_txt}"
+    if status == "DONE":
+        action, urgency = "方便时到总线验收签收", "不急"
+    elif status in ("FAILED", "TIMEOUT"):
+        action, urgency = "看一眼失败原因，决定重派还是放手", "尽快"
+    else:
+        action, urgency = "无需动作", "不急"
+    title = f"[{'已回到待验收' if reopened else '任务终态'}] {status} {callee} {tid}"
+    return {"title": title, "line": line, "body": body, "action": action, "urgency": urgency}
+
+
+def _terminal_alert_event(detail: str) -> None:
+    """终态推送自己没发出去时，往总线事件流写一条告警（进程内直写事件流）。失败只留日志。"""
+    try:
+        from nexusos_xdr import session_state as _ss
+
+        _ss.append_event(agent="xdr", event_type="alert", detail=detail[:500], target="")
+    except Exception as e:  # noqa: BLE001 — 告警也发不出去：日志是最后的可见性
+        _terminal_push_logger.warning(f"[2612111843] 终态推送的告警事件也落不了流: {e}")
+
+
+def _terminal_push_deliver(task_id: str, msg: dict) -> None:
+    """真去发（在后台线程里跑：通道退避最长要等很久，不能站在状态写入的路上）。
+
+    发完把结果并进台账 meta.terminal_notify.push：成没成功、走了哪条通道、时间。
+    推送函数抛异常也算一种结果（error），不会让外面丢掉任何事实。
+    """
+    from nexusos_xdr import task_state as _ts
+
+    try:
+        res = push("L1", msg["title"], msg["body"],
+                   evidence={"what": msg["line"], "action": msg["action"], "urgency": msg["urgency"]})
+        delivered = res.get("deliver") or {}
+        sent = bool(delivered.get("delivered"))
+        rec = {
+            "status": "sent" if sent else "failed", "at": _ts.now_iso(),
+            "channel": delivered.get("channel"), "msg_id": res.get("msg_id"),
+            "fallback_alert": bool(delivered.get("fallback_alert")),
+            "errors": [str(e)[:120] for e in (delivered.get("errors") or [])[-3:]],
+        }
+        if not sent:
+            _terminal_push_logger.warning(f"[2612111843] {task_id} 终态推送没有发出去: {rec}")
+            if not rec["fallback_alert"]:
+                _terminal_alert_event(f"[terminal-push] {task_id} 终态推送全通道失败，兜底告警也没发出去")
+    except Exception as e:  # noqa: BLE001 — 推送出错是一种结果，不能让线程悄悄死掉
+        rec = {"status": "error", "at": _ts.now_iso(), "error": f"{type(e).__name__}: {e}"}
+        _terminal_push_logger.warning(f"[2612111843] {task_id} 终态推送抛异常（状态写入不受影响）: {e}")
+        _terminal_alert_event(f"[terminal-push] {task_id} 终态推送抛异常: {type(e).__name__}: {e}")
+    try:
+        _ts.merge_task_meta(task_id, "terminal_notify", {"push": rec})
+    except Exception as me:  # noqa: BLE001 — 结果写不进台账只留日志
+        _terminal_push_logger.warning(f"[2612111843] {task_id} 终态推送结果落账失败: {me}")
+
+
+def terminal_push_hook(state: dict, prev_status: str) -> None:
+    """「进入终态」钩子：任务第一次进终态（以及判失败/超时后迁回完成）时推一条。
+
+    由 task_state.update_status 在写完状态之后、锁的外面调用。这里只做三件轻活：
+    先把「这次终态通知的安排」如实记进台账 meta.terminal_notify（网址通道有没有配、
+    推送通道准备怎么发），再按开关与日限决定发不发，最后起一个后台线程去发。
+    永不抛异常——它站在状态写入的路上。台账里通知地址非空时，网址通知由巡检照旧发，
+    两条都发；为空时 url 记 not_configured，不让空地址看起来像已经安排了通知。
+    """
+    tid = str(state.get("task_id") or "")
+    try:
+        from nexusos_xdr import task_state as _ts
+
+        msg = build_terminal_message(state, prev_status)
+        caller = str(state.get("caller") or "").strip() or "（无派单方）"
+        has_url = bool(str(state.get("notify_url") or "").strip())
+        plan = {
+            "at": _ts.now_iso(), "status": state.get("status"),
+            "end_reason": state.get("end_reason"), "prev_status": prev_status,
+            "url": {"status": "pending" if has_url else "not_configured"},
+            "push": {"status": "pending"},
+        }
+        if "shadow" in tid.lower():
+            plan["push"] = {"status": "skipped_shadow", "note": "影子测试任务不推"}
+        elif not terminal_push_enabled():
+            plan["push"] = {"status": "skipped_off", "note": f"{TERMINAL_PUSH_SWITCH}=0"}
+        elif not _terminal_push_take_quota(caller, terminal_push_daily_limit()):
+            plan["push"] = {"status": "skipped_daily_limit",
+                            "note": f"{caller} 今天已推满 {terminal_push_daily_limit()} 条"}
+        _ts.merge_task_meta(tid, "terminal_notify", plan)
+        if plan["push"]["status"] != "pending":
+            return
+        if str(os.environ.get(TERMINAL_PUSH_SYNC, "")).strip() == "1":
+            _terminal_push_deliver(tid, msg)
+        else:
+            threading.Thread(target=_terminal_push_deliver, args=(tid, msg),
+                             daemon=True, name=f"terminal-push-{tid}").start()
+    except Exception as e:  # noqa: BLE001 — 状态已经写完落盘，钩子出什么都只告警
+        _terminal_push_logger.warning(f"[2612111843] {tid} 终态推送钩子异常（状态写入不受影响）: {e}")
+        _terminal_alert_event(f"[terminal-push] {tid} 终态推送钩子异常: {type(e).__name__}: {e}")
+        try:
+            from nexusos_xdr import task_state as _ts2
+
+            _ts2.merge_task_meta(tid, "terminal_notify",
+                                 {"push": {"status": "error", "at": _ts2.now_iso(),
+                                           "error": f"{type(e).__name__}: {e}"}})
+        except Exception:  # noqa: BLE001 — 连台账都写不了，日志已是全部
+            pass
 
 
 def _collect_pending_pool(top: int = 3) -> list | None:

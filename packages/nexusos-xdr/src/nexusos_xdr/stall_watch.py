@@ -17,6 +17,7 @@ mcp_server 的 session 心跳守护线程每 120s 驱动一轮；record_poll 处
 tick 里任何一步抛错都记警告日志，不静默。不杀会话、不发邮件。
 """
 import json
+import hashlib
 import logging
 import os
 import re
@@ -123,9 +124,27 @@ def pane_tail(session: str, n: int = 2) -> str:
 
 _PUSH_INTERVALS_SEC = (120.0, 300.0, 600.0)   # 第 1/2/3 次轻推之后各自的等待
 _MAX_PUSHES = 3
-_ERROR_IDLE_MARKERS = ("Error: [provider.", "If this persists, run")
-_ACTIVITY_MARKERS = ("Working for", "Thinking ·", "Retrying",
-                     "Running", "Generating", "esc interrupt")
+# 2611270043：报错标记——原来只有 Kimi 的两种；atomcode 断网重试三次都失败后面板是
+# 「[Error: open failed: error sending request for url (…)」+ 一行「✗ Stopped · N rounds」
+# （11-28 20:50 ac 断网 33 分钟实证两种连接错误，开头都是这一句）。加这两个。
+# opencode 的报错样子没有真实样本（主控翻了今晚 134 份过程日志），不加猜的。
+_ERROR_IDLE_MARKERS = ("Error: [provider.",            # Kimi：配额/服务报错
+                       "If this persists, run",       # Kimi：报错后的恢复提示
+                       "[Error: open failed: error sending request",  # atomcode：最终失败的连接错误（11-28 实证）
+                       "✗ Stopped",                   # atomcode：失败后的收尾行（11-28 实证）
+                       )
+# 活动标记：面板里有这些字样就说明还在干活/还在试，不算停摆。
+# 2611270043：加 atomcode 的「Thinking…」（最常见的活动中样子；原来的「Thinking ·」认不出）；
+# 「Running」原来就认得。
+# 不加「秒后重试」：重试行在三次都失败、✗ Stopped 出来之后还留在屏幕上，当活动标记
+# 会把真实停摆判成「还在试」（本单测试①实证：报错 + 重试行同在最后 10 行）。重试中的
+# 面板本来就没有报错标记，不靠活动标记也能不算停摆。
+# 拿掉「esc interrupt」：它是 opencode 页脚上的一句固定提示，不管干活还是等都在——
+# 放在活动标记里，opencode 的判据永远不成立（11-28 oc 正在干活的面板实证）。
+_ACTIVITY_MARKERS = ("Working for", "Thinking ·", "Retrying",   # Kimi
+                     "Running", "Generating",                  # 通用
+                     "Thinking…",                              # atomcode（11-28 实证）
+                     )
 _RESUME_CALLER = "xdr-stall-resume"           # 改派登记的系统身份（非任何主控名）
 _RESUME_MSG = ("模型服务连接抖动造成的中断，和你的做法无关；请从中断的那一步接着做，"
                "已落盘的不要重做；每做完一步落一次盘。任务号：{tid}")
@@ -174,7 +193,10 @@ def _load_stall_state(path: Path) -> Dict[str, Dict[str, Any]]:
                 if not tid:
                     continue
                 st = state.setdefault(str(tid), {"push_count": 0, "last_push_epoch": 0.0,
-                                                 "phase": "", "redispatch_epoch": 0.0})
+                                                 "phase": "", "redispatch_epoch": 0.0,
+                                                 # 2612181238 冻结层：阶段/轻推与升级计数/上次轻推时刻/上次升级告警时刻
+                                                 "frozen_phase": "", "frozen_nudges": 0, "frozen_escalations": 0,
+                                                 "frozen_nudged_epoch": 0.0, "frozen_last_alert_epoch": 0.0})
                 act = rec.get("action")
                 if act == "push":
                     st["push_count"] += 1
@@ -182,6 +204,19 @@ def _load_stall_state(path: Path) -> Dict[str, Dict[str, Any]]:
                     st["phase"] = "pushing"
                 elif act == "resumed":
                     st["phase"] = "resumed"      # 接上了：当前轮次清零，累计次数不清
+                elif act == "frozen-nudge":
+                    # 记录里的 n 已是累计次数（从 1 起）：直接取，别再加一（加一会把两次升级算成三次、提前进 alert-only）
+                    st["frozen_nudges"] = max(int(rec.get("n") or 0), int(st.get("frozen_nudges") or 0))
+                    st["frozen_nudged_epoch"] = float(rec.get("at_epoch") or 0)
+                    st["frozen_phase"] = "nudged"
+                elif act == "frozen-escalate":
+                    st["frozen_escalations"] = max(int(rec.get("n") or 0), int(st.get("frozen_escalations") or 0))
+                    st["frozen_last_alert_epoch"] = float(rec.get("at_epoch") or 0)
+                    # 升级到上限 → alert-only（停自动轻推）；否则 escalated（窗格再变才算接上）
+                    st["frozen_phase"] = ("alert-only" if st["frozen_escalations"] >= _FROZEN_MAX_ESCALATIONS else "escalated")
+                elif act == "frozen-resume":
+                    st["frozen_phase"] = ""
+                    st["frozen_nudged_epoch"] = 0.0   # 接上了：本轮清零，累计次数不清
                 elif act == "redispatch-skip-no-idle":
                     st["redispatch_epoch"] = float(rec.get("at_epoch") or 0)
                     st["phase"] = "pending-orchestrator"
@@ -453,6 +488,107 @@ def _load_remind_state(path: Path) -> Dict[str, float]:
     return state
 
 
+# ───────────────── 2612181238 H 组：冻结层（dispatch-orchestrator §4「停滞主动巡检」机械化）─────────────────
+# 用户 10:47 定向「任务暂停搁置是很严重的事故」：§4 的执行序列原来靠主控自律，昨晚实证会失效。
+# 判据：RUNNING 任务 last_cb 冻结 ≥ _FROZEN_MIN（20）且窗格末 50 行与上一 tick 完全相同（连续两拍=「完全冻结」）。
+#   输出在变=在干活（§4 陷阱 2：与上轮对比是唯一可靠信号，thinking 转轮字符不可靠）；
+#   长命令例外（§4 第 4 条）：窗格当前命令（pane_current_command）变了=有命令在跑，不算冻结。
+# 处置（§4 配方，不发明新语义）：总线广播主控 + 自动轻推「继续」（走 steer.sh，带提交验证）→ _FROZEN_RECHECK_SEC
+#   （3 分钟）复看 → 仍冻结 → 二次广播升级（含窗格快照；主控裁断 nudge/重启/交接，不自动重启）；
+#   同任务升级 _FROZEN_MAX_ESCALATIONS（3）次后停自动轻推，转纯告警（陷阱 5：防 nudge 风暴）。
+# 画像：etc/delivery-profiles.yaml 的 stuck_signatures 命中（如 omp 步数上限/额度字样）→ 轻推无效，直接告警不轻推。
+# 与报错空闲态流程并行不重复推：面板是报错空闲态的任务交给上面的 _auto_resume。
+_FROZEN_MIN = float(os.environ.get("NEXUS_STALL_FROZEN_MIN", "20"))
+_FROZEN_RECHECK_SEC = float(os.environ.get("NEXUS_STALL_FROZEN_RECHECK_SEC", "180"))
+_FROZEN_MAX_ESCALATIONS = int(os.environ.get("NEXUS_STALL_FROZEN_MAX_ESCALATIONS", "3"))
+_FROZEN_PANE_LINES = 50
+_NUDGE_MSG = "继续"
+_FROZEN_LAST: Dict[str, Dict[str, Any]] = {}   # 进程内：{tid: {"hash", "count", "cmd0"}}（每 tick 与上一拍比）
+_PROFILES_CACHE: Dict[str, Any] = {"mtime": None, "data": None}
+
+
+def pane_lines(session: str, n: int = _FROZEN_PANE_LINES) -> str:
+    """取面板末 n 行原文（保序、去行尾空白）用于哈希对比；取不到返回空串。整体 5 秒超时。"""
+    if not session:
+        return ""
+    try:
+        r = subprocess.run(["tmux", "capture-pane", "-t", f"={session}:", "-p", "-S", f"-{n * 3}"],
+                           capture_output=True, text=True, timeout=5)
+        if r.returncode != 0:
+            return ""
+        lines = [ln.rstrip() for ln in r.stdout.splitlines()]
+        return "\n".join(lines[-n:])
+    except Exception as e:  # noqa: BLE001 — 观测件
+        logger.debug("[stall-watch] pane_lines 取不到(%s): %s", session, e)
+        return ""
+
+
+def pane_current_command(session: str) -> str:
+    """窗格当前前台命令（tmux pane_current_command）——长命令例外用；取不到返回空串。"""
+    if not session:
+        return ""
+    try:
+        r = subprocess.run(["tmux", "display-message", "-t", f"={session}:", "-p", "#{pane_current_command}"],
+                           capture_output=True, text=True, timeout=3)
+        return (r.stdout or "").strip() if r.returncode == 0 else ""
+    except Exception:  # noqa: BLE001 — 观测件
+        return ""
+
+
+def _broadcast_alert(message: str, target: str = "") -> bool:
+    """总线广播 alert（给在线主控；target 可点名）。地址：NEXUS_STALL_ALERT_URL 覆盖，缺省由事件端点推导的广播端点。"""
+    try:
+        import urllib.request
+        url = os.environ.get("NEXUS_STALL_ALERT_URL", "").strip() or (_events_url().rsplit("/session/event", 1)[0] + "/session/broadcast")
+        body = json.dumps({"sender": "xdr", "msg_type": "alert", "target": (target or "").strip(),
+                           "message": message}, ensure_ascii=False).encode()
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=3).close()
+        return True
+    except Exception as e:  # noqa: BLE001 — 广播是附带品，处置主链不依赖它
+        logger.warning("[stall-watch] 总线 alert 发送失败(不阻断): %s", e)
+        return False
+
+
+def load_delivery_profiles() -> Dict[str, Any]:
+    """每执行者投递画像（etc/delivery-profiles.yaml，单一真源）；按 mtime 缓存；读不到返回空表。"""
+    path = Path(os.environ.get("NEXUS_DELIVERY_PROFILES") or
+                (Path(__file__).resolve().parents[6] / "05-System" / "自动化脚本" / "etc" / "delivery-profiles.yaml"))
+    try:
+        mtime = path.stat().st_mtime
+        if _PROFILES_CACHE["data"] is not None and _PROFILES_CACHE["mtime"] == mtime:
+            return _PROFILES_CACHE["data"]
+        import yaml
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        _PROFILES_CACHE.update({"mtime": mtime, "data": data})
+        return data
+    except Exception as e:  # noqa: BLE001 — 画像是增强件，读不到按无画像处理
+        logger.debug("[stall-watch] 画像读不到(%s): %s", path, e)
+        return {}
+
+
+def profile_for(agent: str) -> Dict[str, Any]:
+    return (load_delivery_profiles().get("profiles") or {}).get(agent) or {}
+
+
+def stuck_signature_hit(agent: str, text: str) -> str:
+    """画像的 stuck_signatures 命中哪条（返回名字；没命中返回空串）。"""
+    for sig in (profile_for(agent).get("stuck_signatures") or []):
+        pat = (sig or {}).get("pattern") if isinstance(sig, dict) else None
+        if pat and re.search(pat, text or "", re.I):
+            return str((sig or {}).get("name") or pat)
+    return ""
+
+
+def activity_signature_hit(agent: str, text: str) -> str:
+    """画像的 activity_signatures 命中哪条（如 ds 排队态「send after this turn」=活着，不算冻结）；没命中返回空串。"""
+    for sig in (profile_for(agent).get("activity_signatures") or []):
+        pat = (sig or {}).get("pattern") if isinstance(sig, dict) else None
+        if pat and re.search(pat, text or "", re.I):
+            return str((sig or {}).get("name") or pat)
+    return ""
+
+
 def _append_record(path: Path, rec: Dict[str, Any]) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -468,7 +604,8 @@ def stall_watch_tick(now_epoch: Optional[float] = None,
                      post=None, tasks=None, pane=None,
                      threshold_min: float = 20,
                      pane10=None, sleep_fn=None, steer=None,
-                     redispatch=None, warn=None) -> List[Dict[str, Any]]:
+                     redispatch=None, warn=None,
+                     pane50=None, cmd_fn=None, broadcast=None) -> List[Dict[str, Any]]:
     """单飞入口（2611230959 甲）：非阻塞锁拿不到=上一个 tick 还在跑，本次跳过。
 
     tick 里有 25 秒复核与最长 60 秒的 steer 子进程，绝不允许两个 tick 并发；
@@ -482,12 +619,133 @@ def stall_watch_tick(now_epoch: Optional[float] = None,
             now_epoch=now_epoch, state_path=state_path, remind_state=remind_state,
             post=post, tasks=tasks, pane=pane, threshold_min=threshold_min,
             pane10=pane10, sleep_fn=sleep_fn, steer=steer, redispatch=redispatch,
-            warn=warn)
+            warn=warn, pane50=pane50, cmd_fn=cmd_fn, broadcast=broadcast)
     except Exception as e:  # noqa: BLE001 — 处置层任何一步抛错记警告，不许静默
         logger.warning("[stall-watch] tick 异常: %s", e)
         return []
     finally:
         _TICK_LOCK.release()
+
+
+def _frozen_layer(tasks, now_epoch: float, now_dt: datetime, stall_state: Dict[str, Dict[str, Any]], path: Path,
+                  post_fn, pane50_fn, cmd_fn, steer_fn, broadcast_fn, warn, processed_callees: set) -> Dict[str, int]:
+    """§4「停滞主动巡检」的机械化（判据与配方见上方冻结层注释）。从 tick 进入；返回计数摘要（测试/日志用）。
+
+    每个冻结任务的状态机："" --确认冻结--> nudged --3min 仍冻结--> escalated --30min 冷却后再推--> nudged(第 2 轮)
+    … 升级累计到 _FROZEN_MAX_ESCALATIONS --> alert-only（只按冷却纯告警）；窗格恢复变化 --> ""（frozen-resume）。
+    """
+    counts = {"frozen": 0, "nudged": 0, "escalated": 0, "resumed": 0, "signature": 0, "parked": 0}
+    now_iso = datetime.fromtimestamp(now_epoch).astimezone().isoformat(timespec="seconds")
+    for t in tasks or []:
+        if str((t or {}).get("status") or "").upper() != "RUNNING":
+            continue
+        su = t.get("suspend_until")
+        if su and now_epoch < float(su or 0):
+            continue   # 挂起中（等窗口/外部事件）的任务不碰
+        last = last_callback_ts(t)
+        tid = str(t.get("task_id") or "")
+        if last is None or (now_dt - last).total_seconds() < _FROZEN_MIN * 60:
+            _FROZEN_LAST.pop(tid, None)   # 有回调了：上一拍的哈希记忆作废
+            continue
+        callee = str(t.get("callee") or t.get("to") or "")
+        if not callee:
+            continue
+        st = stall_state.setdefault(tid, {"push_count": 0, "last_push_epoch": 0.0, "phase": "", "redispatch_epoch": 0.0,
+                                          "frozen_phase": "", "frozen_nudges": 0, "frozen_escalations": 0,
+                                          "frozen_nudged_epoch": 0.0, "frozen_last_alert_epoch": 0.0})
+        text = pane50_fn(callee)
+        if not text:
+            continue   # 取不到窗格判不了冻结（宁漏不误判）
+        if activity_signature_hit(callee, text):
+            _FROZEN_LAST.pop(tid, None)   # 画像说这是活着（如 ds 排队态）：窗格静止也不算冻结，哈希记忆作废
+            continue
+        h = hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
+        cmd = cmd_fn(callee)
+        prev = _FROZEN_LAST.get(tid)
+        count = (int(prev.get("count") or 0) + 1) if (prev and prev.get("hash") == h) else 1
+        cmd0 = (prev or {}).get("cmd0") or cmd
+        if prev and prev.get("cmd0") and cmd and cmd != prev["cmd0"]:
+            count = 0   # 长命令例外（§4 第 4 条）：窗格前台命令变了=有命令在跑，不算冻结
+            cmd0 = cmd
+        _FROZEN_LAST[tid] = {"hash": h, "count": count, "cmd0": cmd0}
+        phase = str(st.get("frozen_phase") or "")
+        caller = str(t.get("caller") or "")
+        frozen = count >= 2
+
+        def _rec(action: str, **kw):
+            _append_record(path, {"task_id": tid, "callee": callee, "action": action,
+                                  "at_epoch": now_epoch, "at": now_iso, **kw})
+
+        if not frozen:
+            if phase in ("nudged", "escalated", "alert-only"):
+                # 窗格恢复变化（轻推生效或自行推进）：任何阶段都清本轮阶段——否则升级后恢复的任务下次真冻结
+                # 会带着旧的升级时刻被 30 分钟冷却卡住；累计次数不清（到过 alert-only 的仍按冷却纯告警，直到有回调重置）
+                _rec("frozen-resume")
+                st["frozen_phase"] = ""
+                st["frozen_nudged_epoch"] = 0.0
+                post_fn(f"停滞复看：{tid} 执行者 {callee} 窗格已恢复变化（轻推生效或自行推进）")
+                counts["resumed"] += 1
+            continue
+        counts["frozen"] += 1
+        # 报错空闲态的任务交给上面的 _auto_resume（不重复推）
+        try:
+            if pane_error_idle(pane_tail(callee, n=10)):
+                continue
+        except Exception:  # noqa: BLE001 — 判不了就当不是报错态，继续冻结层流程
+            pass
+        if phase == "nudged":
+            if now_epoch - float(st.get("frozen_nudged_epoch") or 0) < _FROZEN_RECHECK_SEC:
+                continue   # 3 分钟复看窗口未到
+            n = int(st.get("frozen_escalations") or 0) + 1
+            st["frozen_escalations"] = n
+            st["frozen_last_alert_epoch"] = now_epoch
+            st["frozen_phase"] = "alert-only" if n >= _FROZEN_MAX_ESCALATIONS else "escalated"
+            _rec("frozen-escalate", n=n)
+            tail = " ⏎ ".join([ln.strip() for ln in text.split("\n") if ln.strip()][-8:])
+            broadcast_fn(f"停滞升级：{tid} 执行者 {callee} 轻推「继续」后 {_FROZEN_RECHECK_SEC:.0f}s 仍冻结"
+                         f"（第 {n}/{_FROZEN_MAX_ESCALATIONS} 次升级）——请裁断 nudge/重启/交接；窗格末 8 行：{tail[:400]}",
+                         target=caller)
+            if warn is not None:
+                warn(tid, f"停滞升级 第{n}次（轻推后仍冻结，已广播主控）")
+            processed_callees.add(callee)
+            counts["escalated"] += 1
+            continue
+        if phase == "alert-only":
+            if now_epoch - float(st.get("frozen_last_alert_epoch") or 0) < _REMIND_COOLDOWN_SEC:
+                continue
+            st["frozen_last_alert_epoch"] = now_epoch
+            broadcast_fn(f"停滞持续：{tid} 执行者 {callee} 仍冻结（已停自动轻推，纯告警）——请主控处置", target=caller)
+            counts["parked"] += 1
+            continue
+        if phase == "escalated":
+            if now_epoch - float(st.get("frozen_last_alert_epoch") or 0) < _REMIND_COOLDOWN_SEC:
+                continue   # 升级后等主控裁断；冷却到再推一轮（累计到上限转纯告警）
+        sig = stuck_signature_hit(callee, text)
+        if sig:
+            st["frozen_phase"] = "alert-only"
+            st["frozen_last_alert_epoch"] = now_epoch
+            st["frozen_escalations"] = int(st.get("frozen_escalations") or 0) + 1
+            _rec("frozen-escalate", n=st["frozen_escalations"], signature=sig)
+            broadcast_fn(f"停滞（画像命中）：{tid} 执行者 {callee} 命中「{sig}」——轻推无效，请主控处置", target=caller)
+            if warn is not None:
+                warn(tid, f"停滞：画像命中 {sig}（未轻推，已广播）")
+            processed_callees.add(callee)
+            counts["signature"] += 1
+            continue
+        # 首次确认冻结（或升级后冷却到期）：广播主控 + 自动轻推「继续」（§4 第 2 步；不自动重启）
+        n = int(st.get("frozen_nudges") or 0) + 1
+        st["frozen_nudges"] = n
+        st["frozen_nudged_epoch"] = now_epoch
+        st["frozen_phase"] = "nudged"
+        ok = steer_fn(callee, _NUDGE_MSG)
+        _rec("frozen-nudge", n=n, steer_ok=ok)
+        if warn is not None:
+            warn(tid, f"停滞自动轻推「继续」第{n}次（steer_ok={ok}）")
+        broadcast_fn(f"疑似停滞：{tid} 执行者 {callee} 已 {int((now_dt - last).total_seconds() // 60)} 分钟无回调且窗格完全冻结"
+                     f"——已自动轻推「继续」（steer_ok={ok}），{_FROZEN_RECHECK_SEC:.0f}s 后复看", target=caller)
+        processed_callees.add(callee)
+        counts["nudged"] += 1
+    return counts
 
 
 def _stall_watch_tick_impl(now_epoch: Optional[float] = None,
@@ -496,7 +754,8 @@ def _stall_watch_tick_impl(now_epoch: Optional[float] = None,
                      post=None, tasks=None, pane=None,
                      threshold_min: float = 20,
                      pane10=None, sleep_fn=None, steer=None,
-                     redispatch=None, warn=None) -> List[Dict[str, Any]]:
+                     redispatch=None, warn=None,
+                     pane50=None, cmd_fn=None, broadcast=None) -> List[Dict[str, Any]]:
     """巡检一次。返回本次实际发出提示的停摆任务列表（测试用）。
 
     可注入项（全部可选，默认走真实世界）：
@@ -511,6 +770,9 @@ def _stall_watch_tick_impl(now_epoch: Optional[float] = None,
       steer         : 轻推函数 (session, msg)->bool（缺省 _steer_push 走 steer.sh）
       redispatch    : 改派函数 (tid, task, now_epoch)->dict（缺省 _stall_redispatch）
       warn          : 台账留痕函数 (tid, text)（缺省 task_state.append_warning）
+      pane50        : 取面板末 50 行原文函数（2612181238 冻结层用；缺省 pane_lines）
+      cmd_fn        : 取窗格前台命令函数（冻结层长命令例外用；缺省 pane_current_command）
+      broadcast     : 总线广播函数 (message, target=...)->bool（缺省 _broadcast_alert）
     """
     global _TICK_LAST
     now_epoch = time.time() if now_epoch is None else float(now_epoch)
@@ -566,6 +828,20 @@ def _stall_watch_tick_impl(now_epoch: Optional[float] = None,
                                       "at": datetime.fromtimestamp(now_epoch).astimezone().isoformat(timespec="seconds"),
                                       "pane_tail": tail})
             fired.append({"task_id": tid, "callee": callee, "minutes": minutes, "detail": detail})
+
+    # === 冻结层（2612181238 H 组：§4 停滞主动巡检机械化）——提示层之后、处置层之前；
+    # 冻结层轻推/升级过的执行者记进 processed_callees，处置层按既有口径本 tick 跳过（不重复推）。
+    pane50_fn = pane50 if pane50 is not None else pane_lines
+    cmd_fn_d = cmd_fn if cmd_fn is not None else pane_current_command
+    broadcast_fn = broadcast if broadcast is not None else _broadcast_alert
+    try:
+        _frozen_counts = _frozen_layer(tasks or [], now_epoch, now_dt, stall_state, path, post_fn,
+                                       pane50_fn, cmd_fn_d, steer_fn, broadcast_fn, warn, processed_callees)
+    except Exception as e:  # noqa: BLE001 — 冻结层任何一步抛错记警告，不许静默；不影响提示层与处置层
+        logger.warning("[stall-watch] 冻结层异常: %s", e)
+        _frozen_counts = {}
+    if any(v for k, v in _frozen_counts.items() if k != "frozen"):
+        logger.info("[stall-watch] 冻结层本轮: %s", _frozen_counts)
 
     # === 处置层（2611230953 建，2611230959 丙修正：不吃提示层 20 分钟门槛）===
     # 遍历全部在跑任务，用自己的最小年龄（_RESUME_MIN_AGE_SEC）；挂起中的不碰。

@@ -171,18 +171,30 @@ def maybe_push(task_id: str, summary: str, source: str = "",
         return {"status": "error", "error": f"{type(e).__name__}: {e}"}
 
 
-def fire(task_id: str, summary: str, source: str = "") -> None:
+def fire(task_id: str, summary: str, source: str = "", state_path=None, run=None) -> None:
     """fire-and-forget 入口（handler 钩子调这个）：daemon 线程承载网络退避
-    （deliver 最坏 21min），callback 响应零等待（904 §1 同步阻塞红线）。"""
+    （deliver 最坏 21min），callback 响应零等待（904 §1 同步阻塞红线）。
+
+    2612111845 加了两个可选参数，老调用一个字不用改：
+    state_path：通知状态文件（不传还是用默认的那一份）；
+    run：怎么执行线程体（不传就起守护线程；测试可以传一个原地执行的函数，等它跑完再断言）。
+    起因：旧用例真起线程又不指定状态文件，线程常在测试收尾之后才跑到推送——那时替身已经
+    撤掉，调到的是真推送，写的是生产状态文件。
+    """
     def _run():
         try:
-            r = maybe_push(task_id, summary, source)
+            r = maybe_push(task_id, summary, source, state_path=state_path)
             logger.info(f"[Task909] need_decision 通知 task={task_id} "
                         f"→ {r.get('status')}/{r.get('level', '-')}")
             # Task1011 §二：通知留痕 events——观测层可见「已推送」事实，
             # 与 wait_callback 信号（主控感知路）互为印证。留痕失败不影
             # 响通知（fail-open）；本改动待 xdr 下次重启生效（不热加载）。
+            # 2612111845：测试进程里不留痕（测试闸）——它不经替身，直接写运行中的总线。
             if r.get("status") != "error":
+                if notify_push.test_guard_reason():
+                    logger.info(f"[Task909] {notify_push.TEST_GUARD_REASON}："
+                                f"need_decision_notified 不上报 task={task_id}")
+                    return
                 try:
                     from nexusos_xdr import task_state as _ts
                     from nexusos_xdr.session_state import append_event as _ev
@@ -199,4 +211,7 @@ def fire(task_id: str, summary: str, source: str = "") -> None:
         except Exception as e:                    # 双保险
             logger.warning(f"[Task909] fire 线程异常（已吞）: {e}")
 
-    threading.Thread(target=_run, name="nd-notify", daemon=True).start()
+    if run is not None:
+        run(_run)
+    else:
+        threading.Thread(target=_run, name="nd-notify", daemon=True).start()

@@ -46,6 +46,7 @@ from urllib.parse import urlparse, parse_qs
 
 # Task1948（池#235）runbook 7.3：凭据模式拦截——POST /knowledge 携带明文凭据特征的写入
 from nexusos_mem.redact_credential import redact_credentials  # Task 2611269956: 凭据号入库前脱敏
+from nexusos_common.anchors import TASK_CONTEXT_PREFIX, nexus_tmp_dir  # 2612120949：任务上下文文件所在目录只从共享包取
 # 400 拒收（不落 PG/FTS/向量索引）+ 审计日志留痕。模式清单=任务书 9 类；值长度阈值
 # 压误报（文档引用字段名/占位串如 change_me 不拦）。
 CREDENTIAL_PATTERNS = [
@@ -95,7 +96,11 @@ _API_TOKEN = os.environ.get("NEXUS_API_TOKEN", "")
 
 # Task488: ThreadingHTTPServer 多线程——每线程独立 SharedKnowledge 实例（独立 PG 连接）
 # 避免 _global_kb 单例的单一 PG 连接被多线程竞争（cursor/事务冲突）。
-# _global_kb_lock 废弃但保留（threading.local 天然线程隔离）。
+# _global_kb_lock 废弃但保留。
+# 2612300104：线程本地只保证线程之间不共用实例，不等于复用——ThreadingHTTPServer 每个请求
+# 起一个线程、请求结束线程随之结束，所以实际上每个请求新建一个实例、一条 PG 连接（同一
+# keep-alive 连接上的后续请求会沿用，实例的身份是首次构造时的）。跨请求复用要有常驻线程
+# 或连接池，这里不做；能省的是每个请求一次写库（见 _get_kb）。
 _thread_local = threading.local()
 
 # 1822 hang 修复: 可观测计量（/health 暴露）+ handler 级 socket 超时。
@@ -146,14 +151,31 @@ def _health_payload():
 
 
 def _get_kb(agent_id: str) -> SharedKnowledge:
-    """返回当前线程独立的 SharedKnowledge 实例。
+    """返回当前线程的 SharedKnowledge 实例（线程内沿用，身份取首次构造时的）。
 
-    ThreadingHTTPServer 每请求一线程，每线程一个 SharedKnowledge → 一个 PG 连接。
-    PG max_connections=100，本机 API 并发量远低于此。
+    ThreadingHTTPServer 每请求一线程、线程随请求结束，所以多数请求各建一个实例、
+    一条 PG 连接；PG max_connections=100，本机 API 并发量远低于此。
+    构造时不登记执行者：登记是一次写库，而这里每个请求都会构造一次。
     """
     if not hasattr(_thread_local, 'kb'):
-        _thread_local.kb = SharedKnowledge(agent_id=agent_id or "api")
+        _thread_local.kb = SharedKnowledge(agent_id=agent_id or "api", register_agent=False)
     return _thread_local.kb
+
+
+def _storage_unreachable_body(exc) -> dict:
+    """PG 连不上或断连时的应答体；「存储不可达」的说法只在这里定义。"""
+    return {"error": f"存储不可达: {type(exc).__name__}（数据库连不上，稍后重试）"}
+
+
+def _kb_or_unreachable(agent_id: str):
+    """取当前线程的实例；取不到（PG 不可达）时给出应答体，由调用方回 503。
+
+    返回 (实例, None) 或 (None, 应答体)。
+    """
+    try:
+        return _get_kb(agent_id), None
+    except psycopg2_errors.OperationalError as exc:
+        return None, _storage_unreachable_body(exc)
 
 
 def _pg_connect():
@@ -324,19 +346,18 @@ class APIHandler(BaseHTTPRequestHandler):
             _agent_id_explicit = "agent_id" in params
             # Task409: anonymous 时从 nexus_current_task 文件名推断 agent_id
             # 原因: Agent curl search 不带 agent_id → anonymous → annotate=False → 闭环断
-            # 修复: 从 nexus_current_task_{agent}.txt 文件名提取 agent（dispatch 时写）
+            # 修复: 从任务上下文文件的文件名提取 agent（派单时由总线写）
             if agent_id == "anonymous":
                 try:
-                    from pathlib import Path
                     import time as _time_409
                     _ctx_files_409 = sorted(
-                        Path("/tmp").glob("nexus_current_task_*.txt"),
+                        nexus_tmp_dir().glob(f"{TASK_CONTEXT_PREFIX}*.txt"),
                         key=lambda p: p.stat().st_mtime,
                         reverse=True,
                     )
                     for _cf_409 in _ctx_files_409:
                         if _time_409.time() - _cf_409.stat().st_mtime < 300:
-                            agent_id = _cf_409.stem.replace("nexus_current_task_", "")
+                            agent_id = _cf_409.stem[len(TASK_CONTEXT_PREFIX):]
                             break
                 except Exception:
                     pass
@@ -345,16 +366,15 @@ class APIHandler(BaseHTTPRequestHandler):
             task_id = params.get("task_id", [None])[0]
             # Task 322 fallback: task_id 未显式传时，读上下文文件自动关联（小弟无感）
             if task_id is None:
-                from nexusos_mem.shared import _read_current_task_id
+                from nexusos_mem.shared import _read_current_task_id, _task_is_inflight as _task_is_inflight_128
                 if agent_id != "anonymous":
                     task_id = _read_current_task_id(agent_id)
                 else:
                     # Task 326 试运行修复：anonymous 时扫所有上下文文件找最近修改的
                     # 同一时刻通常只有一个 task 在跑，取 mtime 最新的
                     try:
-                        from pathlib import Path
                         ctx_files = sorted(
-                            Path("/tmp").glob("nexus_current_task_*.txt"),
+                            nexus_tmp_dir().glob(f"{TASK_CONTEXT_PREFIX}*.txt"),
                             key=lambda p: p.stat().st_mtime,
                             reverse=True,
                         )
@@ -365,7 +385,10 @@ class APIHandler(BaseHTTPRequestHandler):
                         # 路径首次触发）。模块级已 import time，直接用。
                         for cf in ctx_files:
                             if time.time() - cf.stat().st_mtime < 300:
-                                task_id = cf.read_text(encoding="utf-8").strip() or None
+                                _tid_128 = cf.read_text(encoding="utf-8").strip() or None
+                                # 2612130128（未决池 #2555 第二条）：文件里的任务要在台账里是在途的才关联
+                                if _tid_128 and _task_is_inflight_128(_tid_128):
+                                    task_id = _tid_128
                                 break
                     except Exception:
                         pass
@@ -467,6 +490,11 @@ class APIHandler(BaseHTTPRequestHandler):
             # Task1537: semantic 边 riding opt-in（默认关=生产行为不变；
             # 增值层试点期显式 include_semantic=1 才扩，见 search.py riding 段）
             include_semantic = params.get("include_semantic", ["false"])[0].lower() in ("true", "1", "yes")
+            # 2612130128（未决池 #2554）：只有请求里显式带了的身份才能成为记套用的依据。
+            # 从上下文文件推断出来的执行者名只用于日志与活动记账——这一路没有验过凭据，
+            # 而匿名推断分支在接口重启后会第一次真的生效。
+            from nexusos_mem.shared import annotate_allowed as _annotate_ok_128
+            _annotate_identity = agent_id if _agent_id_explicit else "anonymous"
             # 2611230868: 机器流量不记套用——caller_kind 三处取（query > header > 机器名单）
             _ck = params.get("caller_kind", [""])[0] or self.headers.get("X-Caller-Kind", "")
             from nexusos_mem.apply_honesty import is_machine_caller as _is_machine_868
@@ -484,15 +512,25 @@ class APIHandler(BaseHTTPRequestHandler):
                     import sys as _sys_n1
                     print(f"[2611230884] 名单外 {agent_id} 带 annotate=false 被忽略（防自愿缩分母）",
                           file=_sys_n1.stderr, flush=True)
-                    annotate = agent_id != "anonymous"
+                    annotate = _annotate_ok_128(agent_id, _agent_id_explicit)
             elif annotate_param.lower() in ("true", "1", "yes"):
-                annotate = True
+                if _annotate_identity == "anonymous":
+                    # 2612130128：不带身份却显式要求记套用，按不记处理
+                    import sys as _sys_128
+                    print(f"[2612130128] 不带身份的检索要求记套用，按不记处理（推断出的身份={agent_id}）",
+                          file=_sys_128.stderr, flush=True)
+                    annotate = False
+                else:
+                    annotate = True
             else:
-                # auto(默认): Agent 检索时开, anonymous 检索时关
-                annotate = agent_id != "anonymous"
+                # auto(默认): 显式带了身份才记；不带身份（哪怕推断出了执行者名）不记
+                annotate = _annotate_ok_128(agent_id, _agent_id_explicit)
             _task_q = params.get("task_id", [""])[0] or None
             _sess_q = params.get("session_id", [""])[0] or None
-            kb = _get_kb(agent_id)
+            kb, _unreach = _kb_or_unreachable(agent_id)
+            if kb is None:
+                self._json(503, _unreach)
+                return
             # [Task 376 P0-2] kb.search() 走 _get_conn()→psycopg2.connect，
             # PG 断连/索引损坏时抛 OperationalError，冒泡到 BaseHTTPRequestHandler
             # 不回响应，curl 收到 "Empty reply from server" 调用方无感知系统挂了。
@@ -531,6 +569,10 @@ class APIHandler(BaseHTTPRequestHandler):
                         print(f"[1822] /search 语句超时(过载),不重试快败: {q[:40]}", file=sys.stderr, flush=True)
                         _REQ_STATE["busy"] += 1  # 2611172060：闸内过载 503 busy 同计数（M3 语义在 C2 分开看延迟）
                         self._json(503, {"error": "busy: 检索语句超时(过载保护),请退避重试"})
+                        return
+                    except psycopg2_errors.OperationalError as e:
+                        # 2612300104：PG 连不上——重试无益，直接报存储不可达
+                        self._json(503, _storage_unreachable_body(e))
                         return
                     except Exception as e:
                         if _attempt < 2:
@@ -738,7 +780,10 @@ class APIHandler(BaseHTTPRequestHandler):
                 _on_behalf944 = str(_ent944.get("role", "")) == "orchestrator"
             except Exception:
                 _on_behalf944 = False
-            kb = _get_kb(agent_id)
+            kb, _unreach = _kb_or_unreachable(agent_id)
+            if kb is None:
+                self._json(503, _unreach)
+                return
             try:
                 apply_attempt_id = body.get("apply_attempt_id")
                 if apply_attempt_id is None:
@@ -778,13 +823,13 @@ class APIHandler(BaseHTTPRequestHandler):
                              **({"origin": _po9006.trace_block(_origin9006)} if _origin9006 else {})}),
                 )
                 # 2611230944 乙-3：记录不存在 404；归属/已采用拦截 403
-                if ret.get("status") == 404:
-                    self._json(404, ret)
-                    return
-                if ret.get("status") == 403:
-                    self._json(403, ret)
+                # 2612300104：失败一律按返回里的状态码回（没带状态码按 500）——零写入不回 200
+                if not ret.get("ok"):
+                    self._json(int(ret.get("status") or 500), ret)
                     return
                 self._json(200, ret)
+            except psycopg2_errors.OperationalError as e:
+                self._json(503, _storage_unreachable_body(e))
             except Exception as e:
                 import sys
                 print(f"[api] /apply_outcome 失败: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
@@ -855,7 +900,10 @@ class APIHandler(BaseHTTPRequestHandler):
             if not tag:
                 self._json(400, {"error": "missing required field: tag"})
                 return
-            kb = _get_kb(agent_id)
+            kb, _unreach = _kb_or_unreachable(agent_id)
+            if kb is None:
+                self._json(503, _unreach)
+                return
             try:
                 conn = kb._get_conn()
                 cur = conn.cursor()
@@ -895,6 +943,8 @@ class APIHandler(BaseHTTPRequestHandler):
                 conn.commit()
                 conn.close()
                 self._json(200, {"ok": True, "superseded": affected, "tag": tag})
+            except psycopg2_errors.OperationalError as e:
+                self._json(503, _storage_unreachable_body(e))
             except Exception as e:
                 import sys
                 print(f"[api] /knowledge/supersede-by-tag 失败: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
@@ -1012,6 +1062,13 @@ class APIHandler(BaseHTTPRequestHandler):
                 except Exception: pass  # silent: 同上，防 aborted 毒化
             _REQ_STATE["busy"] += 1  # 2611172060：写入过载 503 busy 同计数
             self._json(503, {"error": "busy: 写入语句超时(过载保护),请退避重试", "hint": "retry-after 1s"})
+            return
+        except psycopg2_errors.OperationalError as e:
+            # 2612300104：PG 连不上——报存储不可达，不按内部错误
+            if kb is not None:
+                try: kb._get_conn().rollback()
+                except Exception: pass  # silent: 同上，防 aborted 毒化
+            self._json(503, _storage_unreachable_body(e))
             return
         except Exception as e:
             # 2611111764: HTTP 边界兜底（#32518 处方）——其余异常（PG 断连/embed 失败
@@ -1147,16 +1204,32 @@ class APIHandler(BaseHTTPRequestHandler):
         pass  # quiet
 
 
+# 2611270096：hang 自诊断的周期转储缺省关掉。
+# 来历（1828）：faulthandler.dump_traceback_later(45, repeat=True) 每 45 秒把全部线程的 Python 栈写进文件，
+# 想抓「任一线程卡住」。实测它自己会出事：在「每请求一线程」的服务里，转储线程与高频生灭的请求线程有竞态，
+# 命中一次后转储线程卡在 dump_traceback 里空转——一个核满转直到进程退出（11-28 傍晚 → 11-30 11:27，
+# 累计 1890 分钟；隔离进程可复现）。而它每次转储到的也只是「主线程在 serve_forever 里等」，诊断价值很低。
+# 所以：缺省不注入；确实要排查 hang 时设 NEXUS_MEM_FH=1 临时打开，排查完去掉。
+_FH_HANDLE = None   # 开着时持有转储文件的句柄——句柄被回收后 faulthandler 就写不进去了
+
+
+def _arm_faulthandler() -> bool:
+    """按开关决定要不要注入周期转储。返回有没有注入。"""
+    global _FH_HANDLE
+    if os.environ.get("NEXUS_MEM_FH") != "1":
+        return False
+    try:
+        fh_dir = os.environ.get("NEXUS_MEM_FH_DIR") or "/tmp/nexus-mem-faulthandler"
+        os.makedirs(fh_dir, exist_ok=True)
+        _FH_HANDLE = open(os.path.join(fh_dir, "traceback.log"), "a", encoding="utf-8")
+        faulthandler.dump_traceback_later(45, repeat=True, file=_FH_HANDLE)
+    except Exception as e:  # noqa: BLE001 — 诊断功能，失败不影响服务
+        print(f"[1828] faulthandler 注入失败(不影响服务): {e}", flush=True)
+        return False
+    return True
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 11537
-    # 1828: hang 自诊断——任一线程卡 >45s 周期性 dump 全线程序列栈（含业务函数名）至持久文件
-    try:
-        _fh_dir = os.environ.get("NEXUS_MEM_FH_DIR") or "/tmp/nexus-mem-faulthandler"
-        os.makedirs(_fh_dir, exist_ok=True)
-        _fh = open(os.path.join(_fh_dir, "traceback.log"), "a", encoding="utf-8")
-        faulthandler.dump_traceback_later(45, repeat=True, file=_fh)
-    except Exception as _e:
-        print(f"[1828] faulthandler 注入失败(不影响服务): {_e}", flush=True)
+    _arm_faulthandler()
     print(f"NEXUS-MEM API Server on :{port}")
     print(f"  auth: {'enabled' if _API_TOKEN else 'disabled (localhost only)'}")
     HTTPServer(("127.0.0.1", port), APIHandler).serve_forever()

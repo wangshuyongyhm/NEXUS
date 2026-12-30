@@ -92,6 +92,11 @@ _RERANK_COOLDOWN = 30.0
 _RERANK_PROBE_INTERVAL = float(os.environ.get("NEXUS_RERANK_PROBE_INTERVAL", "2"))
 # 复现旧语义（任何失败都冷却）：只用于「改前」对照测量与回滚，缺省关。
 _RERANK_LEGACY_COOLDOWN = os.environ.get("NEXUS_RERANK_LEGACY_COOLDOWN") == "1"
+# 2611270096：连续超时熔断。超时「只降级这一次」在偶发时是对的；但工作进程一直不应答时，
+# 每次检索都要白等一个完整的超时（3 秒）——机器满载那两天日志里 396 条降级就是这么来的。
+# 连续到这个次数就按「服务坏了」走同样的短冷却（30 秒、每 2 秒放一次探测），探测通了立刻恢复。
+_RERANK_TIMEOUT_STREAK_MAX = int(os.environ.get("NEXUS_RERANK_TIMEOUT_STREAK", "5"))
+_rerank_timeout_streak = 0          # 连续超时次数（成功一次清零）
 # 送给重排的文本长度（标题 + 正文前 N 字符）。**缺省 500 = 与改造前完全一致**（2611269950 主控裁定）。
 # 想省时间可以设小（例如 300），但**有质量代价**：线上（服务端 max_len 512）实测 16 篇×300 字对 16 篇×500 字，
 # 前 3 条重合中位 0.67。2611269944 里报的「截短零损失」是伪一致——那次两臂都被服务端截到 300，已纠正。
@@ -252,7 +257,7 @@ def _rerank_via_worker(query: str, pool: list, meta: Optional[dict] = None) -> O
       ③ **文本按 `_RERANK_DOC_CHARS` 截短**（候选池大小由调用方按 top_k 取）。
     `meta`（可选）收集本次的情况：applied / reason / ms / pool / doc_chars —— 给调用方回填 explain。
     """
-    global _rerank_down_until, _rerank_next_probe
+    global _rerank_down_until, _rerank_next_probe, _rerank_timeout_streak
     if meta is None:
         meta = {}
     meta.update({"applied": False, "reason": "not_attempted", "ms": 0.0,
@@ -310,6 +315,7 @@ def _rerank_via_worker(query: str, pool: list, meta: Optional[dict] = None) -> O
                 return None
             _RERANK_STATS["applied"] += 1
             _rerank_down_until = 0.0          # 成功即解除冷却（探测口通了就恢复）
+            _rerank_timeout_streak = 0     # 成功一次，连续超时就重新数
             meta["applied"] = True
             meta["reason"] = "ok"
             meta["ms"] = round((time.time() - t0) * 1000, 1)
@@ -320,6 +326,18 @@ def _rerank_via_worker(query: str, pool: list, meta: Optional[dict] = None) -> O
         return None
     except Exception as e:  # noqa: BLE001 — 重排是增值层，任何失败都只能降级，不能影响检索
         kind, detail = _rerank_classify(e)
+        if kind == "timeout":
+            _rerank_timeout_streak += 1
+            if _rerank_timeout_streak >= _RERANK_TIMEOUT_STREAK_MAX:
+                # 连续超时到上限：当作服务坏了——进短冷却，不再让每次检索都白等一个超时
+                _rerank_down_until = time.time() + _RERANK_COOLDOWN
+                _rerank_next_probe = time.time() + _RERANK_PROBE_INTERVAL
+                print(f"[WARN] rerank worker 连续 {_rerank_timeout_streak} 次超时，"
+                      f"进{_RERANK_COOLDOWN:.0f}s冷却（冷却中每{_RERANK_PROBE_INTERVAL:.0f}s放一次探测）",
+                      flush=True)
+                return None
+        else:
+            _rerank_timeout_streak = 0     # 别的失败不并入「连续超时」
         meta["ms"] = round((time.time() - t0) * 1000, 1)
         meta["reason"] = kind
         meta["detail"] = detail
@@ -524,6 +542,155 @@ def exclude_failed_condition(include_failed: bool = False) -> str:
     return "" if include_failed else " AND COALESCE(outcome, '') <> 'failed'"
 
 
+_CALIBRATION_EPS = 1e-6
+
+
+def shift_by_weight(score: float, weight: float) -> float:
+    """把校准权重按对数几率平移进检索分。
+
+    为什么不用乘法：融合分已经夹在 [0, 1] 里，乘完还得夹回去，高分段会被夹成同一个
+    1.0、失去区分度。对数几率平移严格单调，结果恒在 (0, 1) 开区间，权重等于 1.0 时
+    分数不变；权重小于 1.0 把分数往下推，大于 1.0 往上推。分数先夹进开区间，
+    因为 0 和 1 的对数几率是无穷大；权重本身不设上限。
+    """
+    s = min(1.0 - _CALIBRATION_EPS, max(_CALIBRATION_EPS, float(score)))
+    w = max(_CALIBRATION_EPS, float(weight))
+    return 1.0 / (1.0 + math.exp(-(math.log(s / (1.0 - s)) + math.log(w))))
+
+
+def _weight_is_absent(raw) -> bool:
+    """权重字段缺失或是空值才算没带：0.0 不算，它是实实在在的权重。"""
+    return raw is None or raw == ""
+
+
+def calibration_weight_of(row: dict) -> float:
+    """读一条候选的校准权重：字段缺失或是空值才按 1.0 算，0.0 就是 0.0。
+
+    为什么不写成 `or 1.0`：那样 0.0 会被当成缺失换成 1.0，最强的否定信号就看不见了（红队第三轮 A3）。
+    为什么解析不了也不抛错：真实库里这一列是数值，但替身连接与图扩展路径上的行来自别的表，
+    一条坏数据不该让整次检索报错（红队第四轮甲）；按缺失算，留一条带编号的告警（任务 2612072065）。
+    """
+    raw = row.get("calibration_weight")
+    if _weight_is_absent(raw):
+        return 1.0
+    try:
+        return float(raw)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("[2612072065] 候选 %s 的校准权重 %r 不是数值，按缺失算（1.0）", row.get("id"), raw)
+        return 1.0
+
+
+def shifted_score(base: float, weight: float) -> float:
+    """按权重平移一次之后的四位小数分数；权重等于 1.0 时就是校准前分数本身。"""
+    if weight == 1.0:
+        return round(base, 4)
+    return round(shift_by_weight(base, weight), 4)
+
+
+def apply_calibration(row: dict) -> None:
+    """给一条候选做一次校准平移，并留下校准前的分数与所用权重。
+
+    调用方保证每条结果在整条链路上只经过这里一次：融合分算出后、重排分数替换融合分后、
+    降级检索返回后。权重用召回时带进来的 calibration_weight，缺了按 1.0 算；
+    0.0 照常平移，行上仍然留着 0.0，置信标签看得到它。
+    """
+    base = float(row.get("final_score", 0.0) or 0.0)
+    weight = calibration_weight_of(row)
+    row["pre_calibration_score"] = round(base, 4)
+    row["calibration_weight"] = weight
+    if weight != 1.0:
+        row["final_score"] = round(shift_by_weight(base, weight), 4)
+        row["rank"] = row["final_score"]
+
+
+def _merge_reranked(reranked: list, pool: list, results: list, pool_cap: int, meta: dict) -> list:
+    """重排过的行、池里没被重排服务返回的行、池外尾部，依次拼成新的结果序列。
+
+    为什么：重排服务只回池的一部分时，只拼「重排过的行 + 池外尾部」会把池里没回的候选整批丢掉，
+    召回结果静默变少（红队第三轮 A1）。没回的行按融合期的原顺序接在重排过的行后面、池外尾部的前面，
+    保留融合分并在说明里写明没有重排分；条数记进重排元信息的 missing_from_rerank，让这种形态可见。
+
+    为什么先按池过滤：重排服务是外部服务，回了池里没有的编号、或把同一编号回了几遍，
+    这些行的来源、内容、分数都无从核对（红队第四轮甲）。编号不在池里的丢掉，重复的只留服务先回的那条；
+    丢了几条、重复了几条记进重排元信息的 outside_pool_from_rerank 与 duplicates_from_rerank。
+    这两个键只在出现时才写：服务正常时元信息与结果和过滤之前一个字不差（任务 2612072065）。
+    """
+    pool_ids = {row.get("id") for row in pool}
+    kept, seen = [], set()
+    outside = duplicates = 0
+    for row in reranked:
+        row_id = row.get("id")
+        if row_id not in pool_ids:
+            outside += 1
+        elif row_id in seen:
+            duplicates += 1
+        else:
+            seen.add(row_id)
+            kept.append(row)
+    if outside:
+        meta["outside_pool_from_rerank"] = outside
+    if duplicates:
+        meta["duplicates_from_rerank"] = duplicates
+    kept.sort(key=lambda x: float(x.get("final_score", 0.0) or 0.0), reverse=True)
+    missing = [row for row in pool if row.get("id") not in seen]
+    for row in missing:
+        row.pop("_rerank_score", None)
+        explain = row.get("explain")
+        if not isinstance(explain, dict):
+            explain = {}
+        explain["rank_method"] = "weighted_fusion_v3+rerank_missing"
+        row["explain"] = explain
+    meta["missing_from_rerank"] = len(missing)
+    return kept + missing + results[pool_cap:]
+
+
+def _promoted_row(old_row: dict, new_version: dict, query: str) -> dict:
+    """图扩展上浮的新版行：分数取被取代旧条的校准前分数，权重取新版自己的，按这个权重平移一次。
+
+    为什么不用旧条校准后的分：那是按旧条的权重平移过的，新版自己的权重就全链一次都没用上，
+    低权重的新版会挂着高分上浮（红队第三轮 A5）。新版没带权重时才沿用旧条的。
+    """
+    promoted = dict(new_version)
+    pre = old_row.get("pre_calibration_score")
+    if pre is None:
+        pre = float(old_row.get("final_score", 0.0) or 0.0)
+    weight_from = "new_version"
+    if _weight_is_absent(promoted.get("calibration_weight")):
+        weight_from = "superseded_row"
+        promoted["calibration_weight"] = calibration_weight_of(old_row)
+    weight = calibration_weight_of(promoted)
+    promoted["vec_score"] = 0.0
+    promoted["fts_score"] = 0.0
+    promoted["pre_calibration_score"] = round(float(pre), 4)
+    promoted["calibration_weight"] = weight
+    promoted["final_score"] = shifted_score(float(pre), weight)
+    promoted["rank"] = promoted["final_score"]
+    promoted["source"] = "graph_promote"
+    promoted["snippet"] = _make_snippet(promoted.get("content", ""), query)
+    promoted["promoted_via_supersedes"] = {"from_id": old_row["id"]}
+    promoted["explain"] = {
+        "rank_method": "graph_promote_v2",
+        "promoted_from": old_row["id"],
+        "pre_calibration_score_from": "superseded_row",
+        "calibration_weight_from": weight_from,
+    }
+    return promoted
+
+
+def _insert_by_final_score(rows: list, new_row: dict) -> None:
+    """把一行插进按 final_score 降序的列表里它该在的位置。
+
+    停在第一条分数不大于它的行之前：分数不低于被取代的旧条时排在旧条前面（上浮的本义），
+    低于旧条时顺延到后面的行之间。列表本身应当是降序的。
+    """
+    score = float(new_row["final_score"])
+    for index, row in enumerate(rows):
+        if float(row.get("final_score", 0.0) or 0.0) <= score:
+            rows.insert(index, new_row)
+            return
+    rows.append(new_row)
+
+
 def pgvector_search(
     conn,
     query: str,
@@ -656,6 +823,7 @@ def pgvector_search(
             SELECT id, title, content, source_agent, tags, project, task_id,
                    knowledge_type, shadow_code, confidence, created, path,
                    context_coord, outcome, ref_count, updated,
+                   COALESCE(calibration_weight, 1.0) AS calibration_weight,
                    1 - (embedding <=> %s::vector) AS vec_score
             FROM knowledge
             WHERE embedding IS NOT NULL{_sup_filter} AND COALESCE(deprecated, FALSE) = FALSE{where_extra}
@@ -813,12 +981,16 @@ def pgvector_search(
         }
         results.append(row)
 
+    # 校准平移放在这里：融合分已算出，任何截断（连重排候选池的裁切也算）都还没发生
+    for row in results:
+        apply_calibration(row)
     results.sort(key=lambda x: x["final_score"], reverse=True)
 
     # ---- Task 458: Reranker 精排（cross-encoder）----
     # 在 fusion sort 后、父文档去重前对 top-pool 精排。
     # 失败降级（_rerank_via_worker 返 None，跳过用原融合分）。
-    _rr_meta = {"applied": False, "reason": "skipped", "ms": 0.0, "pool": 0, "doc_chars": 0}
+    _rr_meta = {"applied": False, "reason": "skipped", "ms": 0.0, "pool": 0, "doc_chars": 0,
+               "missing_from_rerank": 0}
     if RERANK_ENABLED and len(results) > top_k:
         _pool_cap = _rerank_pool_size(top_k)          # 2611269949：缺省恒 16；按需要取要显式开环境变量
         pool = results[:_pool_cap]
@@ -838,13 +1010,14 @@ def pgvector_search(
                 _fs = min(1.0, max(0.0, _rrs * _prior))
                 _row["rank"] = _fs
                 _row["final_score"] = round(_fs, 4)
+                # 重排分数整条替换了融合分，所以在它之上重新平移，权重仍然只用一次
+                apply_calibration(_row)
                 _exp = _row.get("explain") or {}
                 _exp["rerank_score"] = round(_rrs, 4)
                 _exp["type_prior"] = round(_prior, 4)
                 _exp["rank_method"] = "weighted_fusion_v3+rerank×prior"
                 _row["explain"] = _exp
-            reranked.sort(key=lambda x: float(x.get("final_score", 0.0) or 0.0), reverse=True)
-            results = reranked + results[_pool_cap:]
+            results = _merge_reranked(reranked, pool, results, _pool_cap, _rr_meta)
 
     # ---- 2611269944：可见性——这次有没有重排、花了多久、为什么没重排 ----
     # 挂在每行的 explain 里（explain 已是既有字段，加子键是增量改动）；API 调用方原样透传。
@@ -881,13 +1054,14 @@ def pgvector_search(
 
     # ---- task 1455: 关系边表一跳扩展（graph_expand=True 才走）----
     # 命中旧经验（存在 supersedes 入边=已被新版取代）→ 附新版指引。
-    # annotate 模式只标注不动序列；promote 模式把新版插到旧条位置前
-    # （旧条顺延），分数沿用旧条的——排序契约"顺序=score 降序"不破坏，
-    # explain 里标清楚这是图扩展上浮不是检索分。
+    # annotate 模式只标注不动序列；promote 模式把新版上浮进结果：分数取旧条的校准前分数、
+    # 权重取新版自己的，平移一次后按分数插到它该在的位置，explain 里标清楚分数与权重各从哪来。
     if graph_expand and deduped:
         from nexusos_mem import relation as _relation
-        _edges = _relation.one_hop_in_batch(
-            conn, [r["id"] for r in deduped], rel_type="supersedes")
+        # 任务 2612121932：指引以旧条目现在「被谁取代」的一栏为准——没有边的、边已过时的（旧条目被恢复
+        # 或改指别的新版）都给现在的那一个，指向自己的不标；仍然是一次批量查询（从前只认边表里的入边）
+        _edges = _relation.superseded_guidance_in_batch(
+            conn, [r["id"] for r in deduped])
         if _edges:
             for row in deduped:
                 _e = _edges.get(row["id"])
@@ -905,7 +1079,7 @@ def pgvector_search(
                     SELECT id, title, content, source_agent, tags, project,
                            task_id, knowledge_type, shadow_code, confidence,
                            created, path, context_coord, outcome, ref_count,
-                           updated
+                           updated, COALESCE(calibration_weight, 1.0) AS calibration_weight
                     FROM knowledge WHERE id = ANY(%s)
                     """,
                     (_new_ids,),
@@ -913,29 +1087,17 @@ def pgvector_search(
                 _new_rows = {r["id"]: dict(r) for r in _cur.fetchall()}
                 _cur.close()
                 _existing = {r["id"] for r in deduped}
+                _promoted = []
                 _out = []
                 for row in deduped:
                     _e = row.get("superseded_by_new")
                     if (_e and _e["id"] in _new_rows
                             and _e["id"] not in _existing):
-                        _nr = dict(_new_rows[_e["id"]])
-                        _nr["vec_score"] = 0.0
-                        _nr["fts_score"] = 0.0
-                        # 分数沿用被取代旧条的：插进序列不破降序契约，
-                        # 消费方按 final_score 排序不会乱
-                        _nr["final_score"] = row.get("final_score", 0.0)
-                        _nr["rank"] = _nr["final_score"]
-                        _nr["source"] = "graph_promote"
-                        _nr["snippet"] = _make_snippet(_nr.get("content", ""), query)
-                        _nr["promoted_via_supersedes"] = {"from_id": row["id"]}
-                        _nr["explain"] = {
-                            "rank_method": "graph_promote_v1",
-                            "promoted_from": row["id"],
-                            "inherited_score": _nr["final_score"],
-                        }
-                        _out.append(_nr)
+                        _promoted.append(_promoted_row(row, _new_rows[_e["id"]], query))
                         _existing.add(_e["id"])
                     _out.append(row)
+                for _nr in _promoted:
+                    _insert_by_final_score(_out, _nr)
                 deduped = _out
         # ---- 1522 C 项: relates 边 riding（citation 关联条目批量一跳）----
         # 只标注不动序列（annotate 语义，无 promote 变体——relates 无主次
@@ -1170,7 +1332,8 @@ def build_fts_sql(
 
     _cols = ("id, title, content, source_agent, tags, project, task_id,\n"
              "               knowledge_type, shadow_code, confidence, created, path,\n"
-             "               context_coord, outcome, ref_count, updated,")
+             "               context_coord, outcome, ref_count, updated,\n"
+             "               COALESCE(calibration_weight, 1.0) AS calibration_weight,")
     _rank_block = ("GREATEST(\n"
                    f"                    {rank_fts},\n"
                    "                    CASE WHEN title ILIKE %s OR content ILIKE %s THEN 0.5 ELSE 0 END,\n"
@@ -1554,12 +1717,45 @@ def pg_fts_search(
         r.setdefault("fts_score", round(float(r.get("rank", 0.0) or 0.0), 4))
         r.setdefault("snippet", str(r.get("content", ""))[:150])
 
+    # task 2612121932：一跳扩展的标注与向量轨同一口径（从前全文轨没有标注段）。
+    # 开关关着时不走到这里、不多发查询。
+    if graph_expand and results:
+        from nexusos_mem import relation as _relation
+        _edges = _relation.superseded_guidance_in_batch(conn, [r["id"] for r in results])
+        for row in results:
+            _e = _edges.get(row["id"])
+            if _e:
+                row["superseded_by_new"] = _e
+                _exp = row.get("explain") or {}
+                _exp["graph_edge"] = "supersedes_in"
+                row["explain"] = _exp
     return results
 
 
 # ---------------------------------------------------------------------------
 # 纯 FTS 降级（embedding 未就绪 / 编码不可用时）
 # ---------------------------------------------------------------------------
+
+FTS_FALLBACK_MARGIN_ENV = "NEXUS_FTS_FALLBACK_MARGIN"
+FTS_FALLBACK_MARGIN_DEFAULT = 40
+
+
+def _fts_fallback_margin() -> int:
+    """降级检索在「偏移 + 条数」之外多取的余量：缺省 40 条，环境变量可以调。
+
+    环境变量里填负数按 0 算（不少取也不多取），填的不是整数用缺省值——
+    降级路径不该因为一个配置写错而整条不可用。
+    """
+    raw = (os.environ.get(FTS_FALLBACK_MARGIN_ENV) or "").strip()
+    if not raw:
+        return FTS_FALLBACK_MARGIN_DEFAULT
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning("降级检索的余量配置 %s=%r 不是整数，按缺省 %d 条算",
+                       FTS_FALLBACK_MARGIN_ENV, raw, FTS_FALLBACK_MARGIN_DEFAULT)
+        return FTS_FALLBACK_MARGIN_DEFAULT
+
 
 def fts_fallback_search(
     conn,
@@ -1576,10 +1772,18 @@ def fts_fallback_search(
     """embedding 全表缺失时的降级路径：纯 PG FTS + ILIKE（task 253 清理）。
 
     task 245 zvec 已退役、task 253 pgvector_search 已是主路。本函数仅在
-    knowledge 表尚无任何 embedding（冷启动/迁移中）时兜底。
+    knowledge 表尚无任何 embedding（冷启动/迁移中）时兜底；主路 PG 超时时也从这里降级重试。
+
+    先多取一段余量，对取回的全部行做校准平移并排序，再切出要的那一页——窗口内的候选
+    不会被原始名次提前截掉。这里的保证弱于主路：余量窗口之外仍然可能漏。
     """
-    return pg_fts_search(
-        conn, query, top_k=top_k,
-        knowledge_type=knowledge_type, project=project, tag=tag, offset=offset,
+    window = offset + top_k + _fts_fallback_margin()
+    results = pg_fts_search(
+        conn, query, top_k=window,
+        knowledge_type=knowledge_type, project=project, tag=tag, offset=0,
         core_only=core_only, pool=pool, include_failed=include_failed,
     )
+    for row in results:
+        apply_calibration(row)
+    results.sort(key=lambda x: float(x.get("final_score", 0.0) or 0.0), reverse=True)
+    return results[offset:offset + top_k]

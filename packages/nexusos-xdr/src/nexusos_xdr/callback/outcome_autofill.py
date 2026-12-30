@@ -182,7 +182,7 @@ def autofill_for_task(task_id: str, body: dict) -> dict:
     )
     for attempt in real[:MAX_AUTOFILL]:
         try:
-            kb.record_apply_outcome(
+            written = kb.record_apply_outcome(
                 apply_attempt_id=attempt["id"],
                 exp_id=attempt["target_id"],
                 result=result,
@@ -192,11 +192,19 @@ def autofill_for_task(task_id: str, body: dict) -> dict:
                 entry="system",
                 system_flow="outcome-autofill",  # 2611230960 乙：显式系统流程参数
             )
-            ret["filled"] += 1
         except Exception as e:
             # 单条失败不中断整批（其余 attempt 不陪葬）
             logger.warning(
                 "[Task1450][autofill] %s attempt=%s 回填失败(继续): %s",
                 task_id, attempt["id"], e,
+            )
+            continue
+        if written.get("ok"):
+            ret["filled"] += 1
+        else:
+            # 失败用返回值报告（ok=False，带状态码），不是异常：不计成功
+            logger.warning(
+                "[Task1450][autofill] %s attempt=%s 未计入: status=%s %s",
+                task_id, attempt["id"], written.get("status"), written.get("error"),
             )
     return ret

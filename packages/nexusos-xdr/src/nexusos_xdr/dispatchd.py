@@ -355,15 +355,20 @@ def extract_tool_calls_from_pane(pane_text: str) -> List[str]:
     return found
 
 
-def build_cap_reminder(reason: str) -> str:
+def build_cap_reminder(reason: str, hard_kill: bool = True) -> str:
     """构造注入到小弟输入框的 system-reminder 文本。
 
     Steve Kinney "early stopping generate"：到 cap 时给一轮综合机会，不硬杀。
+    hard_kill：宽限过后会不会强制结束。费用上限会（默认值）；步数上限从 2612111838
+    起只提醒、不判失败，传 False——文案要说真话，不能再说「将强制结束」催小弟仓促交卷。
     """
-    return (
-        f"<system-reminder>{reason}。立即用现有信息收尾，"
-        f"不要再调用工具。{CAP_GRACE_PERIOD_SEC}s 后仍未 done 将强制结束。</system-reminder>"
-    )
+    if hard_kill:
+        consequence = f"{CAP_GRACE_PERIOD_SEC}s 后仍未 done 将强制结束。"
+    else:
+        consequence = (f"宽限 {CAP_GRACE_PERIOD_SEC}s 过后只提醒、不判失败，"
+                       f"任务到超时才由超时判定收尾。")
+    return (f"<system-reminder>{reason}。立即用现有信息收尾，不要再调用工具。"
+            f"{consequence}</system-reminder>")
 
 
 # === 常量 ===
@@ -907,7 +912,119 @@ _dispatch_bind_deps(__import__(sys.modules[__name__.__package__].__name__, froml
 
 # 公开 API（原 dispatchd.dispatch 调用方零变化；老名保持）
 dispatch = _dispatch_impl
-check_status = _check_status_impl
+
+
+# 2612120000：check_status 是 HTTP /task/<id>（httpapi/routes.py）与 MCP 工具
+# check_task_status（tools/registry.py——L0 匿名只读层）共同的数据源，两张对外
+# 面孔在总出入口统一过对外视图，凭据类字段不出进程。物理实现 dispatch/main.py 不动；
+# 进程内读台账走 task_state.load_state（回调校验等），也不受影响。
+def check_status(task_id: str) -> Dict[str, Any]:
+    return task_state.public_task_view(_check_status_impl(task_id))
 cancel_task = _cancel_task_impl
 request_approval = _request_approval_impl
 list_supported_agents = _list_supported_agents_impl
+
+
+# ============================================================================
+# 2612300112：在场投影——台账是在场状态的真源，在场记录是它的投影
+# 每 PATROL_INTERVAL 秒读一次在途单：有在途单的执行者刷成 working，并带上最新一张单
+# 的任务目录名；上一轮由本线程刷成 working、这一轮已没有在途单的，刷回 idle。
+# 状态与任务都没变、记录的心跳也还新鲜时不写（幂等）；在途期间至少每 PRESENCE_KEEPALIVE
+# 秒续一拍，记录才不会被按「无心跳」清掉。
+# ============================================================================
+
+import threading  # noqa: E402  与上面 patrol、dispatch 两段中段导入同款写法
+from datetime import datetime, timezone  # noqa: E402
+
+PRESENCE_KEEPALIVE = 60  # 秒：与各家 60 秒一拍的心跳同频
+PRESENCE_IDLE_TASK = "待命等派单"
+_presence_state_lock = threading.Lock()
+_presence_projected: Dict[str, str] = {}  # 执行者 -> 本线程最近一次写成 working 时的任务目录名
+_presence_projection_thread: Optional["threading.Thread"] = None
+
+
+def _task_label(task_path: str) -> str:
+    """任务目录名：…/task/<目录名>/input/task.md 的倒数第三段；取不到就原样返回。"""
+    parts = str(task_path or "").rstrip("/").split("/")
+    return parts[-3] if len(parts) >= 3 else str(task_path or "")
+
+
+def presence_targets() -> Dict[str, str]:
+    """在途单给出的目标态：{执行者: 最新一张 RUNNING 单的任务目录名}。"""
+    newest: Dict[str, tuple] = {}
+    for row in task_state.list_active() or []:
+        callee = str(row.get("callee") or "").strip()
+        if not callee or str(row.get("status") or "").upper() != "RUNNING":
+            continue
+        created = str(row.get("created") or "")
+        if callee not in newest or created > newest[callee][0]:
+            newest[callee] = (created, _task_label(row.get("task_path") or ""))
+    return {callee: label for callee, (_, label) in newest.items()}
+
+
+def _heartbeat_is_fresh(entry: Any) -> bool:
+    """在场记录的最后一拍是否在 PRESENCE_KEEPALIVE 秒内；读不出来按不新鲜算。"""
+    try:
+        last = datetime.fromisoformat(str(entry.get("last_heartbeat")).replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - last).total_seconds() < PRESENCE_KEEPALIVE
+    except Exception:  # noqa: BLE001 — 缺字段或格式不认识都当作不新鲜，交给本轮去写
+        return False
+
+
+def project_presence_once() -> Dict[str, str]:
+    """跑一轮投影，返回这一轮写过的 {执行者: 写入后的状态}。"""
+    from nexusos_xdr import session_state  # 局部导入：session_state 回头引用 agents，避免导入期成环
+
+    targets = presence_targets()
+    written: Dict[str, str] = {}
+    with _presence_state_lock:
+        sessions = session_state.load_sessions()
+        for callee, label in targets.items():
+            entry = sessions.get(callee)
+            unchanged = (isinstance(entry, dict) and entry.get("status") == "working"
+                         and entry.get("current_task") == label)
+            if unchanged and _heartbeat_is_fresh(entry):
+                continue
+            try:
+                session_state.heartbeat_agent(callee, status="working", current_task=label)
+            except ValueError as e:  # 身份校验不过或名字已退役：跳过这一个，不影响别的
+                logger.warning("[presence-projection] %s 的在场记录没写成: %s", callee, e)
+                continue
+            written[callee] = "working"
+        for callee in [name for name in _presence_projected if name not in targets]:
+            try:
+                session_state.heartbeat_agent(callee, status="idle", current_task=PRESENCE_IDLE_TASK)
+            except ValueError as e:
+                logger.warning("[presence-projection] %s 的在场记录没刷回 idle: %s", callee, e)
+                continue
+            written[callee] = "idle"
+        _presence_projected.clear()
+        _presence_projected.update({c: targets[c] for c, st in written.items() if st == "working"})
+    return written
+
+
+_presence_stop = threading.Event()
+
+
+def _presence_projection_loop() -> None:
+    logger.info("[presence-projection] 在场投影线程启动（间隔 %ss）", PATROL_INTERVAL)
+    while not _presence_stop.is_set():
+        try:
+            written = project_presence_once()
+            if written:
+                logger.info("[presence-projection] 刷新 %s", written)
+        except Exception as e:  # noqa: BLE001 — 一轮失败不中断线程；台账、派单与回调照常
+            logger.error("[presence-projection] 本轮投影异常（不中断循环）: %s", e)
+        _presence_stop.wait(PATROL_INTERVAL)
+
+
+def start_presence_projection_thread() -> "threading.Thread":
+    """启动在场投影 daemon 线程（幂等：线程还活着就直接返回它）。"""
+    global _presence_projection_thread
+    with _presence_state_lock:
+        if _presence_projection_thread is not None and _presence_projection_thread.is_alive():
+            return _presence_projection_thread
+        _presence_projection_thread = threading.Thread(
+            target=_presence_projection_loop, name="presence-projection", daemon=True)
+        _presence_projection_thread.start()
+        return _presence_projection_thread

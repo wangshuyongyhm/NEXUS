@@ -9,6 +9,8 @@
 import；flock/锁语义零变化（陷阱 2）。段内函数定义（屏障三件套/goal 上下文）
 随段迁入为本模块顶层函数。
 """
+from __future__ import annotations   # 3.9 兼容：本模块自带 PEP604 注解（如 _write_dispatch_barrier_checkpoint 的 str | None），不在定义时求值（任务 2612181232）
+
 import json
 import logging
 import os
@@ -21,7 +23,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from nexusos_xdr import task_state
-from nexusos_common import subpath  # 1960：锚点单源（design §2.1 行10）
+from nexusos_common.anchors import nexus_tmp_dir  # 1960：锚点单源（design §2.1 行10）
+from nexusos_xdr.task_context import clear_task_context, write_task_context
 from nexusos_xdr._mem_compat import scrubbed_env_or_raise  # Task627/1597: cancel 快照 md5 用；容错接入（[mem] extra，缺包时报安装指引）
 from nexusos_xdr.guards import execute_guard_global, DestructiveOperationError  # Task627: request_approval 守卫（叶子模块无环）
 from nexusos_xdr.patrol import _start_patrol_thread as start_patrol_thread
@@ -50,6 +53,242 @@ def dispatch_gate_decision(result):
         return "pass", "gate passed"
     return "pass", "只有 WARN，不拦"
 
+
+# === 2612120310：送达状态落台账与事件（发送函数挂在实例上的 last_delivery；开关没开时没有）===
+_DELIVERY_STATUSES = ("已消费", "未确认", "无法判断")
+
+
+def _delivery_state_of(agent):
+    """发送函数挂在实例上的送达状态；不是三样齐备（status、resends、at）的字典就当没有。"""
+    state = getattr(agent, "last_delivery", None)
+    if not isinstance(state, dict):
+        return None
+    if state.get("status") not in _DELIVERY_STATUSES or "resends" not in state or "at" not in state:
+        return None
+    return dict(state)
+
+
+def _delivery_detail(task_id: str, to: str, delivery_ok: bool, state) -> str:
+    """投递事件的文字，与送达状态一致：未确认时写「送达未确认」，不写「投递成功」。
+    没有送达状态（开关没开）时与改前逐字相同。"""
+    if not delivery_ok or state is None:
+        return f"{task_id} → {to} 投递{'成功' if delivery_ok else '失败'}（send_task）"
+    status = state.get("status")
+    if status == "未确认":
+        return (f"{task_id} → {to} 送达未确认（send_task 返回成功，但执行者窗格里没有消费的证据；"
+                f"补发 {state.get('resends')} 次）")
+    if status == "无法判断":
+        return f"{task_id} → {to} 投递成功（send_task，送达无法判断）"
+    return f"{task_id} → {to} 投递成功（send_task，送达已确认）"
+
+
+def _record_delivery(task_id: str, state) -> None:
+    """送达状态写进这张单任务记录的 meta.delivery；这一步自己出错只写一行日志，不影响派单。"""
+    if state is None:
+        return
+    try:
+        task_state.merge_task_meta(task_id, "delivery", state)
+    except Exception as _dw:  # noqa: BLE001 — 观测字段，写不进去不挡派单
+        logger.warning(f"[2612120310][{task_id}] 送达状态落台账失败（不影响派单）: {_dw}")
+
+
+# === 2612181232 E2：派单前弹窗拦截（2026-12-21 kimi 升级框事故：派单回车被弹窗吃掉→误装 2.10.1→CLI 退出→delivery_failed）===
+# 各 agent 的 popup_patterns 只管救援键序（kimi 的是空表=不检测），这里是不依赖 agent 配置的通用硬拦：
+# 抓目标窗格末段，命中「升级框 / 选择菜单 / 全屏遮罩」特征就 fail-closed 不派发，并发 alert 广播给主控（含快照行）。
+_POPUP_WINDOW_LINES = 15   # 只看末 15 行非空内容：对话框/菜单贴着输入区；正文里提到「更新」不算
+_POPUP_UPGRADE_RE = re.compile(
+    r"update available|install update|install now|update now|new version (is )?available|upgrade (now|available)|"
+    r"升级|安装更新|立即安装|立即更新|有新版本|新版本可用", re.I)
+# 对话控件线索：模态框自己的「Esc 继续/关闭」、选择菜单的「choose/select an option」「↑↓ 选择」。
+# 故意不含裸 esc（状态栏「esc to interrupt」常驻）与裸 ❯（输入框提示符常驻）——两者都会把正常窗格误判成弹窗。
+_POPUP_CUE_RE = re.compile(
+    r"esc(?:ape)? to (continue|close|cancel|dismiss|exit)|press esc(?:ape)?( to| and)?|"
+    r"choose (an? )?(option|one|from)|select (an? )?(option|one)|please choose|请选择|选择一项|"
+    r"↑↓|↑ ↓|arrow keys? to (select|navigate|move)", re.I)
+_POPUP_FRAME_RE = re.compile(r"^\s*[│╭╰├└─╮╯┤┘║╔╗╚╝═]{3,}")   # 一行以 ≥3 个框线字符开头=边框行
+_POPUP_DIALOG_LINE_RE = re.compile(r"^\s*[│╭╰├└─╮╯┤┘║╔╗╚╝═]")  # 以任一框线字符开头=对话框内部行（kimi 的「│  Esc to skip │」这种）
+_POPUP_FRAME_MIN = 6                                        # 末段 ≥6 条边框行=全屏菜单/遮罩框（普通输入框只有两三条）
+# 2612181238 H 组：投递画像 etc/delivery-profiles.yaml（单一真源）里的 popup_patterns 叠加到通用特征——
+# 各执行者自己的弹窗形态（kimi 升级框、对话框）写在那份 yaml，派单前拦截按目标执行者取；读不到按无画像处理。
+_DELIVERY_PROFILES_CACHE: Dict[str, Any] = {"mtime": None, "data": None}
+
+
+def _load_delivery_profiles() -> dict:
+    p = Path(os.environ.get("NEXUS_DELIVERY_PROFILES") or
+             (Path(__file__).resolve().parents[5] / "etc" / "delivery-profiles.yaml"))
+    try:
+        mtime = p.stat().st_mtime
+        if _DELIVERY_PROFILES_CACHE["data"] is not None and _DELIVERY_PROFILES_CACHE["mtime"] == mtime:
+            return _DELIVERY_PROFILES_CACHE["data"]
+        import yaml
+        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        _DELIVERY_PROFILES_CACHE.update({"mtime": mtime, "data": data})
+        return data
+    except Exception as _dp_e:  # noqa: BLE001 — 画像是增强件，读不到按无画像
+        logger.debug(f"[2612181238] 投递画像读不到（按无画像）: {_dp_e}")
+        return {}
+
+
+def _profile_popup_patterns(agent_name: Optional[str]) -> list:
+    prof = ((_load_delivery_profiles().get("profiles") or {}).get(agent_name or "") or {})
+    return [str(x) for x in (prof.get("popup_patterns") or []) if x]
+
+
+def _popup_kind_in(pane_text: Optional[str], agent_name: Optional[str] = None) -> str:
+    """窗格末段像哪种弹窗（升级框 / 选择菜单·遮罩）；不像返回空串。
+    判定=特征词或控件线索，且必须是对话自己的线索；正文里提到「更新」、状态栏的 esc、输入框的 ❯ 都不算。
+    agent_name 给了就叠加该执行者画像的 popup_patterns（2612181238）：画像特征只在对话行上算线索，防正文误拦。"""
+    if not pane_text:
+        return ""
+    lines = [ln for ln in pane_text.split("\n") if ln.strip()][-_POPUP_WINDOW_LINES:]
+    window = "\n".join(lines)
+    frames = sum(1 for ln in lines if _POPUP_FRAME_RE.match(ln))
+    cue = bool(_POPUP_CUE_RE.search(window)) or frames >= _POPUP_FRAME_MIN
+    # 2612181238：画像特征只在对话行上算线索——以框线字符开头的行，或匹配段占该行一半以上；
+    # 正文里提到「esc to skip / Install update」不算（E2 口径：特征词必须是对话自己的）。
+    prof_hit = ""
+    for pat in _profile_popup_patterns(agent_name):
+        m = re.search(pat, window, re.I)
+        if not m:
+            continue
+        ln = next((l for l in lines if re.search(pat, l, re.I)), "")
+        s = ln.strip()
+        if _POPUP_DIALOG_LINE_RE.match(ln) or (s and len(m.group(0)) >= max(6, len(s) // 2)):
+            prof_hit = pat
+            break
+    if not cue and not prof_hit:
+        return ""
+    if _POPUP_UPGRADE_RE.search(window):
+        ln = next((l for l in lines if _POPUP_UPGRADE_RE.search(l)), "")
+        return f"升级框（{ln.strip()[:80]}）"
+    if prof_hit:
+        ln = next((l for l in lines if re.search(prof_hit, l, re.I)), "")
+        return f"弹窗（画像 {agent_name}：{prof_hit}；{ln.strip()[:60]}）"
+    ln = next((l for l in lines if _POPUP_CUE_RE.search(l) or _POPUP_FRAME_RE.match(l)), lines[-1])
+    return f"选择菜单或遮罩框（{ln.strip()[:80]}）"
+
+
+def _post_bus_alert(caller: str, message: str) -> bool:
+    """广播一条 alert 给在线主控（msg_type=alert）。发不出去只记日志并返回 False——调用方的主责都不依赖它。"""
+    try:
+        import urllib.request
+        from nexusos_xdr.stall_watch import _events_url
+        base = _events_url().rsplit("/session/event", 1)[0]
+        body = json.dumps({"sender": (caller or "xdr").strip() or "xdr", "msg_type": "alert",
+                           "message": message}, ensure_ascii=False).encode()
+        req = urllib.request.Request(f"{base}/session/broadcast", data=body,
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=3).close()
+        return True
+    except Exception as e:  # noqa: BLE001 — 告警是附带品，拦住派单/标失败才是主责
+        logger.warning(f"[2612181232] 总线 alert 发送失败（不改变主责）: {e}")
+        return False
+
+
+def _alert_popup_blocked(to: str, caller: str, kind: str, pane_text: Optional[str]) -> None:
+    """弹窗拦截的告警：广播给在线主控（含快照末 4 行）。"""
+    tail = " ⏎ ".join([ln.strip() for ln in (pane_text or "").split("\n") if ln.strip()][-4:])   # 末 4 行非空
+    _post_bus_alert(caller, f"派单拦截：{to} 窗格有{kind}，派单回车会被吃掉（12-21 kimi 升级框事故同款）——"
+                            f"先处理弹窗再派。窗格末 4 行：{tail[:300]}")
+
+
+# === 2612181232 E1：投递消费验证（12-21 kimi 单 CALLBACK-MISSING 5 连响、~10 分钟才判死）===
+# 派单后起验证线程：started 回调到达 或 窗格 context 数字增长 → 已消费；90s 软告警（疑似未消费，建议看窗格）；
+# 240s 硬判：标 FAILED(delivery_failed) + 弹窗检测 + 窗格快照告警主控（不自动重启，主控裁决）。started 任意时刻到达即解除。
+# 既有 CALLBACK-MISSING（ack 链）保留作二级兜底。阈值依据：今晚 27 单「派发→started」中位 54s / p90 133s / max 355s，
+# 90s 硬判会误杀约四分之一慢消费——主控 need_decision 定案 90s 软告警 + 240s 硬判（任务书范围增补二）。
+CONSUME_SOFT_SEC = float(os.environ.get("NEXUS_CONSUME_SOFT_SEC", "90"))
+CONSUME_HARD_SEC = float(os.environ.get("NEXUS_CONSUME_HARD_SEC", "240"))
+CONSUME_POLL_SEC = float(os.environ.get("NEXUS_CONSUME_POLL_SEC", "10"))
+_CTX_NUM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([KM]?)\s*/\s*\d+(?:\.\d+)?\s*[KM]?", re.I)
+
+
+def _pane_context_number(pane_text: Optional[str]) -> Optional[float]:
+    """从窗格末几行取 context 用量数字（如 637.0K/1M → 637000）；取不到返回 None（只剩 started 回调这一条判据）。"""
+    if not pane_text:
+        return None
+    tail = "\n".join([ln for ln in pane_text.split("\n") if ln.strip()][-6:])
+    m = _CTX_NUM_RE.search(tail)
+    if not m:
+        return None
+    unit = (m.group(2) or "").upper()
+    return float(m.group(1)) * (1000 if unit == "K" else 1_000_000 if unit == "M" else 1.0)
+
+
+def _started_arrived(task_id: str, state_loader=None) -> bool:
+    loader = state_loader or task_state.load_state
+    try:
+        st = loader(task_id)
+    except Exception:  # noqa: BLE001 — 读不到台账按未到达处理，下一轮再看
+        return False
+    return isinstance(st, dict) and any(
+        isinstance(c, dict) and c.get("status") == "started" for c in (st.get("callbacks") or []))
+
+
+def _verify_consumption(task_id: str, agent, caller: str, soft_s: Optional[float] = None, hard_s: Optional[float] = None,
+                        poll_s: Optional[float] = None, sleep=time.sleep, clock=time.time,
+                        state_loader=None, bus_post=None, mark_failed=None) -> str:
+    """投递消费验证：返回 'started' / 'context' / 'failed'。时钟、台账加载、告警发送、标失败都可注入（测试用）。"""
+    soft_s = CONSUME_SOFT_SEC if soft_s is None else soft_s
+    hard_s = CONSUME_HARD_SEC if hard_s is None else hard_s
+    poll_s = CONSUME_POLL_SEC if poll_s is None else poll_s
+    bus_post = bus_post or _post_bus_alert
+    to = getattr(agent, "name", "?")
+
+    def _pane():
+        try:
+            return agent.capture_pane(25)
+        except Exception:  # noqa: BLE001 — 抓不到窗格只少了 context 这一条判据
+            return None
+
+    def _meta(v):
+        try:
+            task_state.merge_task_meta(task_id, "consumption", v)
+        except Exception:  # noqa: BLE001 — 观测字段
+            pass
+
+    t0 = clock()
+    baseline = _pane_context_number(_pane())
+    soft_sent = False
+    while True:
+        if _started_arrived(task_id, state_loader):
+            _meta({"consumed": "started", "after_s": round(clock() - t0, 1)})
+            logger.info(f"[2612181232-E1][{task_id}] started 回调到达，消费确认（{round(clock() - t0)}s）")
+            return "started"
+        ctx = _pane_context_number(_pane())
+        if baseline is not None and ctx is not None and ctx > baseline:
+            _meta({"consumed": "context", "after_s": round(clock() - t0, 1), "from": baseline, "to": ctx})
+            logger.info(f"[2612181232-E1][{task_id}] 窗格 context 增长，消费确认（{round(clock() - t0)}s）")
+            return "context"
+        elapsed = clock() - t0
+        if elapsed >= hard_s:
+            pane = _pane()
+            kind = _popup_kind_in(pane, to)   # 2612181238：叠加目标执行者画像的弹窗特征
+            tail = " ⏎ ".join([ln.strip() for ln in (pane or "").split("\n") if ln.strip()][-6:])
+            err = f"投递后 {int(hard_s)}s 无消费迹象（无 started 回调、窗格 context 未增长）"
+            if mark_failed is None:
+                try:
+                    task_state.update_status(task_id, "FAILED", error=err, end_reason="delivery_failed")
+                except ValueError as ve:   # 已是终态（done/failed 已先到）——不重复标，只记一句
+                    logger.info(f"[2612181232-E1][{task_id}] 硬判时任务已是终态，不重复标失败: {ve}")
+                except Exception as e:    # noqa: BLE001 — 标失败失败也要把告警发出去
+                    logger.warning(f"[2612181232-E1][{task_id}] 标失败异常: {e}")
+            else:
+                mark_failed(task_id, err)
+            _meta({"consumed": "failed", "after_s": round(elapsed, 1), "popup": kind or ""})
+            bus_post(caller, f"投递未消费（硬判 {int(hard_s)}s）：{task_id} → {to} 无 started 回调、窗格 context 未增长；"
+                             f"已标 FAILED(delivery_failed)。{'弹窗：' + kind + '；' if kind else ''}窗格末 6 行：{tail[:400]}"
+                             f"——建议：查弹窗/看窗格，是否重启会话由主控裁决（不自动重启）")
+            logger.warning(f"[2612181232-E1][{task_id}] {err}；已标 delivery_failed 并告警")
+            return "failed"
+        if elapsed >= soft_s and not soft_sent:
+            soft_sent = True
+            _meta({"soft_alert_at": round(elapsed, 1)})
+            bus_post(caller, f"投递疑似未消费（软告警 {int(soft_s)}s）：{task_id} → {to} 尚无 started 回调、窗格 context 未增长"
+                             f"——建议看一眼窗格（可能在慢慢读任务书；硬判 {int(hard_s)}s）")
+            logger.info(f"[2612181232-E1][{task_id}] 软告警已发（{int(elapsed)}s）")
+        sleep(poll_s)
+
 def _atomic_write_text(path: Path, text: str) -> None:
     """原子写任务书副本（Task1594 池#234 批次2 D1）。
 
@@ -76,6 +315,76 @@ def _atomic_write_text(path: Path, text: str) -> None:
         except OSError:
             pass
         raise
+
+
+# 2612120235：副本里这两个键在行首各只留一行。标记行前缀要与 dispatch() 里写标记行的那一处
+# 逐字一致（"> 🔧 dispatched xdr task_id: `"）——两头各改各的会让第三条分支认不出原任务书从哪里开始。
+_COPY_CRED_KEYS = ("credential_id:", "search_credential_id:")
+_DISPATCHED_MARKER_PREFIX = "> 🔧 dispatched xdr task_id: `"
+
+
+def _drop_cred_key_lines(lines: list) -> list:
+    """去掉行首形态的凭据键行：一行去掉行首空白后以 credential_id: 或 search_credential_id:
+    开头才算（不管值是什么）。行中间出现的字样——正文里的示例、说明——不算，不动。"""
+    return [ln for ln in lines if not ln.lstrip().startswith(_COPY_CRED_KEYS)]
+
+
+def _strip_cred_keys_in_leading_block(text: str) -> str:
+    """去掉开头这一段头部（text 以 --- 开头）里原有的凭据键行，其余原样。
+    找得到收尾线（\\n---）就只管收尾线之前；找不到就管到第一个空行为止。"""
+    fm_end = text.find("\n---", 4)
+    lines = text.split("\n")
+    if fm_end > 0:
+        n = text[:fm_end].count("\n") + 1          # 收尾线之前的行数（不含收尾线）
+        return "\n".join(_drop_cred_key_lines(lines[:n])) + text[fm_end:]
+    for i, ln in enumerate(lines):
+        if ln.strip() == "":
+            return "\n".join(_drop_cred_key_lines(lines[:i]) + lines[i:])
+    return "\n".join(_drop_cred_key_lines(lines))
+
+
+def with_copy_credentials(text: str, cred_id: str, search_cred_id: str) -> str:
+    """往派发副本的全文里写入这次签发的凭据两行，返回新全文（纯函数，任务 2612120235）。
+
+    保证副本里 credential_id 与 search_credential_id 两个键在行首各只出现一行，值都是这次签发的。
+    出事那次（任务 2612120133，2026-12-12 01:38）：任务书头部带占位值 credential_id: auto，真凭据
+    两行写进了同一段头部却没有去掉占位值——副本里这个键出现两行、占位值在前；统一回调命令读凭据
+    取第一个匹配，总线判「出示了错误的值」，执行者做完的活交不了卷。
+
+    三种开头形态：
+      1. 副本以 --- 开头且找得到收尾线：先去掉这第一段头部里原有的两个键的行，再把这次的两行
+         写在收尾线之前；
+      2. 副本以 --- 开头但找不到收尾线：保持原来的做法（在文件最前面另起一段头部），并把开头
+         那段里（到第一个空行为止）原有的两个键的行去掉；
+      3. 副本不以 --- 开头、且以任务号标记行开头：保持原来的做法（另起一段头部），并把原任务书
+         自己那段头部里原有的两个键的行去掉。不以标记行开头的（原任务书本来就没有头部）无处可清，
+         照旧只另起一段头部。
+    「键的行」只认行首形态；行中间的字样与正文里的示例不动。两行都为空时原样返回（一张凭据都
+    没签发到的情形，现在就是不写）。调用方负责读副本、原子写回与打日志；这里只算文本。
+    """
+    cred_lines = []
+    if cred_id:
+        cred_lines.append(f"credential_id: {cred_id}")
+    if search_cred_id:
+        cred_lines.append(f"search_credential_id: {search_cred_id}")
+    if not cred_lines:
+        return text
+    block = "\n".join(cred_lines)
+    new_block = f"---\n{block}\n---\n\n"
+    if text.startswith("---\n"):
+        fm_end = text.find("\n---", 4)
+        if fm_end > 0:
+            head_lines = _drop_cred_key_lines(text[:fm_end].split("\n"))
+            return "\n".join(head_lines) + "\n" + block + text[fm_end:]
+        return new_block + _strip_cred_keys_in_leading_block(text)
+    stripped = text
+    if text.startswith(_DISPATCHED_MARKER_PREFIX):
+        sep = text.find("\n\n")                    # 标记行是一行，后面跟一个空行；原任务书从空行之后开始
+        if sep >= 0:
+            prefix, rest = text[:sep + 2], text[sep + 2:]
+            if rest.startswith("---\n"):
+                stripped = prefix + _strip_cred_keys_in_leading_block(rest)
+    return new_block + stripped
 
 # Task639 🟡8: 副本注入模板抽常量（原两处 f-string 嵌套 + {{}} 转义，脆弱难读；
 # 常量 + .format 单层替换，占位符见字即得）。to=目标小弟，cred=search 凭据 ID。
@@ -124,15 +433,15 @@ def _dep(name: str):
 
 # === Task595 #45: dispatch 副作用前 checkpoint 屏障 ===
 # send_keys 投递不可逆——投递前强制留 checkpoint（崩溃后可精确恢复「派了没派」）。
-# goal 来源：LOOP 会话上下文（环境变量 NEXUS_LOOP_GOAL / /tmp/nexus_loop_goal.txt），
+# goal 来源：LOOP 会话上下文（环境变量 NEXUS_LOOP_GOAL / 运行期目录里的 nexus_loop_goal.txt），
 # 非 LOOP 场景（交互式单派）无 goal——用 task_path 摘要做身份（屏障仍生效）。
 
 def _loop_goal_context() -> str:
-    """读当前 LOOP goal（env → /tmp 文件 → 空）。读不到不阻塞（降级 task_path 身份）。"""
+    """读当前 LOOP goal（环境变量 → 运行期目录里的文件 → 空）。读不到不阻塞（降级 task_path 身份）。"""
     goal = os.environ.get("NEXUS_LOOP_GOAL", "")
     if not goal:
         try:
-            gp = Path(os.environ.get("NEXUS_TMP_DIR") or subpath("tmp")) / "nexus_loop_goal.txt"
+            gp = nexus_tmp_dir() / "nexus_loop_goal.txt"
             if gp.exists():
                 goal = gp.read_text(encoding="utf-8").strip()
         except Exception:
@@ -250,10 +559,10 @@ def _presence_autoregister(agent_name: str, task_id: str, task_path: str = "") -
 
 
 
-def _nn_clash_warning(task_path: str) -> "str | None":
-    """Task991: 任务编号撞号检测（不拦只提示）——task/ 下同 NN 前缀不同目录名
-    （09010832 实锤：两个 989-* 并存=两主控编号空间未协调）。只 ls 目录名
-    一层不递归；task 目录从 task_path 上两级推导（勿硬编码路径）。"""
+def _nn_clash_dirs(task_path: str) -> tuple[str, str, list[str]] | None:
+    """Task991 撞号检测本体 → (本目录名, NN, 同号异名目录清单)；无撞号 / 非数字 NN / 路径异常 → None。
+    口径：task/ 下同 NN 前缀不同目录名（09010832 实锤：两个 989-* 并存=两主控编号空间
+    未协调）。只 ls 目录名一层不递归；task 目录从 task_path 上两级推导（勿硬编码路径）。"""
     try:
         task_dir = Path(task_path).resolve().parent.parent
         nn = task_dir.name.split("-", 1)[0]
@@ -263,11 +572,20 @@ def _nn_clash_warning(task_path: str) -> "str | None":
                           if d.is_dir() and d.name != task_dir.name
                           and d.name.split("-", 1)[0] == nn)
         if siblings:
-            return (f"任务编号撞号：{task_dir.name} 与 {', '.join(siblings)} "
-                    f"同为 NN={nn}（多主控编号空间未协调，注意任务书引用歧义）")
+            return task_dir.name, nn, siblings
     except Exception:
         pass
     return None
+
+
+def _nn_clash_warning(task_path: str) -> str | None:
+    """Task991 撞号提示文案——dispatch 入口硬拦（任务 2612300108）的 409 payload.error 单一真源。"""
+    hit = _nn_clash_dirs(task_path)
+    if hit is None:
+        return None
+    name, nn, siblings = hit
+    return (f"任务编号撞号：{name} 与 {', '.join(siblings)} "
+            f"同为 NN={nn}（多主控编号空间未协调，注意任务书引用歧义）")
 
 
 def _parse_suspend_until(val) -> Optional[float]:
@@ -425,6 +743,28 @@ def dispatch(
                 }, ensure_ascii=False),
                 status_code=409,
             )
+
+    # === Step 0.6: 撞号硬拦（任务 2612300108，池 #3210）===
+    # 为什么在入口：编号约束只盖住走 task-next-id.sh 的调用方，手工/旁路取号无人拦
+    # （12-29 实证：同一分钟两方各得 2612281046，旧版只 warn 不拦、派单照常放行，最后
+    # 人工改名兜底）——dispatch 入口是最后咽喉，号怎么来的都过这道门。
+    # 无 force 逃生口：同 NN 不同目录名不存在合法场景，修法=重取号并更名后再派。
+    # 同 busy 检查：在主 try 之外，抛出前必须手动放锁（finally 管不到）。
+    _clash = _nn_clash_dirs(task_path)
+    if _clash is not None:
+        _dep('_release_lock')(fd)
+        _name, _nn, _siblings = _clash
+        logger.warning(f"[dispatch-block] {caller} 撞号拒派 NN={_nn}: {_name} 与 {_siblings}")
+        raise _dep('DispatchError')(
+            json.dumps({
+                "nn_clash": True,
+                "error": _nn_clash_warning(task_path),
+                "conflict_dirs": _siblings,
+                "hint": ("bash 05-System/自动化脚本/task-next-id.sh 重取号并更名任务目录后再派"
+                         "（dispatch 入口撞号硬拦，无 force 逃生口）"),
+            }, ensure_ascii=False),
+            status_code=409,
+        )
     task_id = f"xdr-{to}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
     # 1646: 高风险标记（dispatch-orchestrator §5 审读机器化的标记半边）——
     # 任务书内容命中风险词表 → task_state 记 high_risk=true（ack 侧强制 audit_mem）。
@@ -454,6 +794,22 @@ def dispatch(
         if not agent.is_idle():
             raise _dep('DispatchError')(
                 f"Agent {to} session 不空闲（可能正在执行任务）",
+                status_code=409,
+            )
+
+        # === Step 2.5: 弹窗拦截（任务 2612181232 E2）——升级框/选择菜单/遮罩命中即 fail-closed ===
+        # 放在 create_task 之前：不留半注册的孤儿单。放行与否只看窗格特征，不看 agent 配置
+        # （kimi 的 popup_patterns 曾是空表=不检测，12-21 升级框就这样吃到派单回车）。抓不到窗格按无弹窗放行。
+        _pane_for_popup = None
+        try:
+            _pane_for_popup = agent.capture_pane(_POPUP_WINDOW_LINES + 10)
+        except Exception as _pp_e:  # noqa: BLE001 — 观测件失败不拦派单（下游 send_task 自有兜底）
+            logger.warning(f"[2612181232-E2][{to}] 抓窗格失败（按无弹窗放行）: {_pp_e}")
+        _popup_kind = _popup_kind_in(_pane_for_popup, to)   # 2612181238：叠加目标执行者画像的弹窗特征
+        if _popup_kind:
+            _alert_popup_blocked(to, caller, _popup_kind, _pane_for_popup)
+            raise _dep('DispatchError')(
+                f"Agent {to} 窗格有{_popup_kind}：派单文本的回车会被弹窗吃掉（误装/误选），先处理弹窗再派（任务 2612181232 E2）",
                 status_code=409,
             )
 
@@ -570,6 +926,7 @@ def dispatch(
         # 第4轮设计2：dispatch() 内路由内触发，Agent 绕不过
         # gate 失败不阻塞 dispatch（fail-open），但凭据 prerequisites 标 gate_passed=False
         _dispatch_gate_passed = "unknown"  # 默认 unknown（gate 不可用时）
+        _dg_rec = None  # 2612120134: 门禁算出了结论就不为 None——except 分支不覆盖它
         try:
             from nexusos_gate.gate_engine import check as _gate_check_fn  # Task668 ②
             # Task530 A4: task_dir 传任务根（对照 :1774 正确写法）。
@@ -582,13 +939,27 @@ def dispatch(
                 "task_id": task_id,
                 "task_dir": str(_td_a4),
                 "target_agent": to,
+                # 2612111838 之后总线内的派单门禁会真拦：场景配置把调用方名列为必填，要放进 context（关键字参数那份照旧）
+                "agent": caller,
             }, agent=caller)
             _dispatch_gate_passed = _disp_gate_result.get("passed", False)
+            # 2612120134：门禁结论落台账（meta.dispatch_gate）——以后门禁没真跑、
+            # 没通过，读任务记录就知道（池 #2492 的教训：结论只进日志与凭据前置条件，
+            # 十二天没人发现派单门禁一直校验失败）。status 四态：passed（含只有提醒）/
+            # failed（有硬拦项，这种单本来就会被拦，记录照样要写）/unavailable（引擎
+            # 导入不到）/error（门禁自己抛异常，另带异常类型名，不带可能含敏感内容
+            # 的异常全文）。不放任何凭据号的值。
+            _gate_decision, _gate_reason = dispatch_gate_decision(_disp_gate_result)
+            _dg_rec = {
+                "status": "failed" if _gate_decision == "block" else "passed",
+                "at": task_state.now_iso(),
+                "rejects": sorted({str(r.get("id")) for r in (_disp_gate_result.get("hard_fails") or []) if r.get("id")}),
+                "warns": sorted({str(r.get("id")) for r in (_disp_gate_result.get("warns") or []) if r.get("id")}),
+            }
             # Task 2611230853 件二：派单门禁真拦（原 fail-open 行为注释保留在文件末尾说明）
             # 有 REJECT 硬拦项 → 不派：按派单接口已有失败格式抛 DispatchError（带 hard_fails 原文）。
             # 任务记录在更早的 create_task 已落盘，无法真正"不注册"——就地置 FAILED 并写 error，
             # 避免留下悬挂的 PENDING 记录（状态枚举不动，见 task_state.TERMINAL_STATES 注释）。
-            _gate_decision, _gate_reason = dispatch_gate_decision(_disp_gate_result)
             if _gate_decision == "block":
                 _hard_txt = _gate_reason
                 logger.warning(f"[Task393][{task_id}] dispatch gate 硬拦，不派单: {_hard_txt}")
@@ -609,8 +980,22 @@ def dispatch(
                 logger.info(f"[Task393] {task_id} dispatch gate passed")
         except ImportError:
             logger.debug(f"[Task393] gate_engine 不可用, dispatch gate 跳过")
+            if _dg_rec is None:  # 2612120134：引擎导入不到也留结论
+                _dg_rec = {"status": "unavailable", "at": task_state.now_iso(),
+                           "rejects": [], "warns": []}
         except Exception as _dge:
             logger.debug(f"[Task393] dispatch gate 异常（fail-open）: {_dge}")
+            if _dg_rec is None:  # 2612120134：门禁自己抛异常也留结论（不带异常全文）
+                _dg_rec = {"status": "error", "error_type": type(_dge).__name__,
+                           "at": task_state.now_iso(), "rejects": [], "warns": []}
+        # 2612120134：统一在门禁段结束之后落台账——照交卷门禁 meta.gate_result 的款
+        # （锁内 RMW 写 meta 一个键）。这一步自己出错不许影响派单：包自己的容错，
+        # 失败只写一行日志；也不吞派单本来的异常。
+        if _dg_rec is not None:
+            try:
+                task_state.merge_task_meta(task_id, "dispatch_gate", _dg_rec)
+            except Exception as _dgw:
+                logger.warning(f"[2612120134][{task_id}] 门禁结论落台账失败（不影响派单）: {_dgw}")
 
         # === Task392 P0+P1: 签发 dispatch 凭据（gate 结果写入 prerequisites）===
         # 凭据 = 行为合法发生的必要条件证明。dispatch 签发 → callback 校验 → 双向信任。
@@ -662,29 +1047,12 @@ def dispatch(
             # === Task441: 凭据注入到副本 frontmatter（让小弟能读到 credential_id + search_credential_id）===
             # 副本已在 L1335 写入。这里在签发凭据后回写 frontmatter。
             # 借鉴 exp_injector 的"副本写入后再次重写"模式（dispatchd.py:1351）。
+            # 2612120235：算新全文的逻辑抽成了 with_copy_credentials（纯函数，可单测）；
+            # 这里的读副本、原子写回与日志不变（日志只记有没有，不带凭据号的值）。
             try:
                 if _cred_id or _search_cred_id:
-                    _cred_lines = []
-                    if _cred_id:
-                        _cred_lines.append(f"credential_id: {_cred_id}")
-                    if _search_cred_id:
-                        _cred_lines.append(f"search_credential_id: {_search_cred_id}")
-                    _cred_block = "\n".join(_cred_lines)
-
                     _cur_text = dispatched_path.read_text(encoding='utf-8')
-                    if _cur_text.startswith("---\n"):
-                        _fm_end = _cur_text.find("\n---", 4)
-                        if _fm_end > 0:
-                            _new_text = (
-                                _cur_text[:_fm_end] + "\n" + _cred_block +
-                                _cur_text[_fm_end:]
-                            )
-                        else:
-                            # frontmatter 无结束标记，包裹一层
-                            _new_text = f"---\n{_cred_block}\n---\n\n" + _cur_text
-                    else:
-                        # 无 frontmatter，创建一个
-                        _new_text = f"---\n{_cred_block}\n---\n\n" + _cur_text
+                    _new_text = with_copy_credentials(_cur_text, _cred_id, _search_cred_id)
                     _atomic_write_text(dispatched_path, _new_text)  # Task1594 原子写
                     logger.info(f"[Task441][{task_id}] 凭据已注入副本 frontmatter: "
                                 f"cred={bool(_cred_id)} search_cred={bool(_search_cred_id)}")
@@ -756,19 +1124,21 @@ def dispatch(
         # === Step 5+6: send_task（含回调指令）===
         # Task 279 P1-6: send_task 传副本路径（task.dispatched.<task_id>.md），
         # 小弟读副本时拿到的 task_id 已是 xdr-ac-XXX 格式，与 task_state 主键一致
-        task_state.update_status(task_id, "RUNNING")
+        _mark_running_or_conflict(task_id)
 
         # 🔴 Task 325 试运行修复：写 task_id 上下文文件（dispatch 主流程，所有 Agent 必经）
         # 不能放 base.py send_task（AC 重写了 send_task 不调 super，会绕过）
         # 放 dispatch 主流程 send_task 调用前，确保所有 Agent 都生效
         try:
-            ctx_file = Path(os.environ.get("NEXUS_TMP_DIR") or subpath("tmp")) / f"nexus_current_task_{to}.txt"
-            ctx_file.write_text(task_id, encoding="utf-8")
+            ctx_file = write_task_context(to, task_id)
             logger.info(f"[Task325][{task_id}] 写入 task 上下文文件: {ctx_file}")
         except Exception as _e:
             logger.warning(f"[Task325] 写 task 上下文文件失败（不阻塞）: {_e}")
 
         _delivery_ok = bool(agent.send_task(str(dispatched_path), task_id))
+        # 2612120310：发送函数挂在实例上的送达状态（开关 NEXUS_DELIVERY_CONFIRM=1 时才有）——
+        # 读出来给事件文字与任务记录用；没有就照旧。
+        _delivery_state = _delivery_state_of(agent)
         # === 2611192130 J1: dispatch_delivery —— 实际投递结果落流（MEM#118115：
         # dispatch 类型 11 月绝迹，投递成败无痕）。fire-and-forget（emit_system_event
         # 内部吞异常），agent=caller 主控视角，delivered 字段供对账器判投递段。
@@ -776,17 +1146,27 @@ def dispatch(
             from nexusos_xdr import session_state as _ss_j1
             _ss_j1.emit_system_event(
                 caller, "dispatch_delivery",
-                detail=f"{task_id} → {to} 投递{'成功' if _delivery_ok else '失败'}（send_task）",
+                detail=_delivery_detail(task_id, to, _delivery_ok, _delivery_state),
                 target=f"task:{task_id}",
                 extra={"callee": to, "delivered": _delivery_ok},
             )
         except Exception as _dd_e:
             logger.debug(f"[j1] dispatch_delivery 事件失败(不阻塞): {_dd_e}")
+        # 2612120310：送达状态写进这张单任务记录的 meta.delivery（它自己出错不影响派单）
+        _record_delivery(task_id, _delivery_state)
         if not _delivery_ok:
             task_state.update_status(task_id, "FAILED", error="send_task 返回失败", end_reason="error")
             raise _dep('DispatchError')(f"send_task 到 {to} 失败", status_code=502)
 
         logger.info(f"[dispatch] {task_id} 已派发给 {to}，等待回调...")
+
+        # === 2612181232 E1：投递消费验证线程（90s 软告警 / 240s 硬判；started 到达即解除；daemon，不阻塞派单）===
+        try:
+            import threading as _th_e1
+            _th_e1.Thread(target=_verify_consumption, args=(task_id, agent, caller), daemon=True,
+                          name=f"consume-verify-{task_id}").start()
+        except Exception as _e1e:  # noqa: BLE001 — 验证线程起不来不影响已完成的派单
+            logger.warning(f"[2612181232-E1][{task_id}] 消费验证线程启动失败（不阻塞派单）: {_e1e}")
 
         # === Task637 池#74: presence 服务端代注册（投递成功即在线，不依赖小弟自觉 init）===
         _presence_autoregister(to, task_id, task_path)
@@ -805,9 +1185,6 @@ def dispatch(
         if not wait:
             _r991 = {"task_id": task_id, "status": "RUNNING", "callee": to,
                      "message": f"已派发，异步执行中。查状态: GET /task/{task_id}"}
-            _w991 = _nn_clash_warning(task_path)
-            if _w991:
-                _r991["warning"] = _w991
             return _r991
 
         # === Step 7-9: 等待回调 ===
@@ -877,9 +1254,7 @@ def dispatch(
 
         # Task 322 试运行修复：清理小弟 task_id 上下文文件（防下次同 agent 关联到旧 task）
         try:
-            ctx_file = Path(os.environ.get("NEXUS_TMP_DIR") or subpath("tmp")) / f"nexus_current_task_{to}.txt"
-            if ctx_file.exists():
-                ctx_file.unlink()
+            clear_task_context(to)
         except Exception as _e:
             logger.debug(f"[Task322] 清理 task 上下文文件异常（不阻塞）: {_e}")
 
@@ -892,9 +1267,6 @@ def dispatch(
             "error": result.get("error"),
             "duration": final_state_obj.get("duration_sec") if final_state_obj else None,
         }
-        _w991 = _nn_clash_warning(task_path)
-        if _w991:
-            _r991["warning"] = _w991
         return _r991
 
     except _dep('DispatchError'):
@@ -926,6 +1298,26 @@ def check_status(task_id: str) -> Dict[str, Any]:
     if state is None:
         raise _dep('DispatchError')(f"任务不存在: {task_id}", status_code=404)
     return {"task_id": task_id, "source": "xdr-state", **state}
+
+
+def _mark_running_or_conflict(task_id: str) -> None:
+    """PENDING→RUNNING 的迁移（任务 2612300100）：update_status 自己就是锁内读-判-写，撞上终态
+    （派发途中被取消 / 被硬判）或别的非法迁移时转 DispatchError 409，不让 ValueError 裸穿成 500；
+    这一步在 send_task 之前——拦下就不投递。"""
+    try:
+        task_state.update_status(task_id, "RUNNING")
+    except ValueError as ve:
+        raise _dep('DispatchError')(f"任务 {task_id} 派发前状态冲突，未投递: {ve}", status_code=409) from ve
+
+
+def _write_cancelled(task_id: str, **fields: Any) -> None:
+    """cancel 的终态写入（任务 2612300100）：cancel_task 进门时的终态检查到真正写入之间隔着 Ctrl+C 与
+    md5 轮询（最多 3s），期间回调可能先到——update_status 的锁内读-判-写是唯一权威，撞上终态转
+    DispatchError 409；同值 CANCELLED 已在 update_status 里 no-op（双击 / 并发取消幂等）。"""
+    try:
+        task_state.update_status(task_id, "CANCELLED", **fields)
+    except ValueError as ve:
+        raise _dep('DispatchError')(f"任务 {task_id} 取消时状态冲突（可能已 done/failed）: {ve}", status_code=409) from ve
 
 
 def cancel_task(task_id: str, _internal_reason: Optional[str] = None) -> Dict[str, Any]:
@@ -1027,8 +1419,8 @@ def cancel_task(task_id: str, _internal_reason: Optional[str] = None) -> Dict[st
     if corrupted:
         # v0.4 Step 5: 文件损坏 → 标记 CANCELLED（detail 在 error 字段）
         # Task 281 P2-24: 修正注释 CANCELLED_CORRUPTED → CANCELLED（task_state TERMINAL_STATES 只有 CANCELLED）
-        task_state.update_status(
-            task_id, "CANCELLED",
+        _write_cancelled(
+            task_id,
             error=f"{_internal_reason or '用户取消'}；检测到文件损坏: {corrupted}",
             end_reason="aborted",
         )
@@ -1040,7 +1432,7 @@ def cancel_task(task_id: str, _internal_reason: Optional[str] = None) -> Dict[st
             "message": f"已取消，但检测到 {len(corrupted)} 个文件可能损坏（Ctrl+C 中断写操作）: {corrupted}",
         }
 
-    task_state.update_status(task_id, "CANCELLED", error=_internal_reason or "用户取消", end_reason="aborted")
+    _write_cancelled(task_id, error=_internal_reason or "用户取消", end_reason="aborted")
 
     logger.info(f"[cancel] {task_id} 已取消，checkpoint 已保存，文件完整性正常")
     return {

@@ -2,18 +2,16 @@
 # -*- coding: utf-8 -*-
 """layer2_calibrate.py — Task406: Layer2 校准反馈层。
 
-配对引擎（apply_attempt 预测 vs apply_outcome 真实）→ 偏差量化 → 校准因子 → 影响 search 排序。
+收集结果（apply_attempt 预测 vs apply_outcome / knowledge.outcome 真实）→ 偏差量化 →
+由一条经验的全部偏差一次算出校准权重 → 影响 search 排序。
 
-冷启动三档（ds 第7轮设计）：
-  <10 配对：不校准（calibration_weight 保持 1.0）
-  10-50 配对：弱校准（±10% 微调）
-  >50 配对：正常校准
-
+直接运行这个文件默认只预演、不写库，--write 才写。
 不改 A-Z 字母值，只在排序层乘法叠加 calibration_weight。
 """
-import json
+import argparse
+import csv
 import logging
-from datetime import datetime, timezone
+from collections import defaultdict
 
 import psycopg2
 
@@ -27,24 +25,43 @@ RETIRE_WEIGHT = 0.4
 MIN_RESULTS_FOR_RETIRE = 5
 # 2611192127 #973: inferred_apply（expire 推断套用）弱正档位——推导见 quantify_deviation
 INFERRED_WEAK_POSITIVE = 0.2
-# Wave3(2026-08-14): 10→5。Wave2 清洗+expire 后配对池增大，但单次 run 配对数
-# 受 apply_outcome 时序影响。降到 5 让弱校准(multiplier=0.1)在数据稀疏期提前生效
-COLD_START_NO_CALIB = 5
-COLD_START_WEAK = 50       # 10-50 弱校准(±10%) / >50 正常
+# 先验条数：算平均偏差时分母多加这么多条「中性结果」。结果少时先验占大头，权重靠近 1.0；
+# 结果越多先验越不重要，权重才越远离 1.0
+PRIOR_RESULTS = 2.0
+# 新旧权重相差不超过这个数就不写库：同一份数据重跑必须零写入
+WEIGHT_CHANGE_EPSILON = 0.001
+TOP_CHANGES_SHOWN = 50
+HISTOGRAM_BINS = (
+    (0.4, "<0.4"),
+    (0.7, "0.4–0.7"),
+    (0.9, "0.7–0.9"),
+    (1.1, "0.9–1.1"),
+    (1.5, "1.1–1.5"),
+    (CALIB_MAX, "1.5–2.0"),
+)
 
 
 def _get_conn():
     return psycopg2.connect(f"dbname={DB}")
 
 
-def pair_predictions_with_outcomes():
-    """配对引擎：找 apply_attempt（预测）和对应的 apply_outcome（真实结果）。
+def collect_outcomes() -> list:
+    """收集每条经验的每一个结果事件，供重算权重用。
 
-    配对键：apply_outcome.detail->>'exp_id' = apply_attempt.target_id
-    + 时间窗口（outcome 在 attempt 之后）
+    为什么不再「每条经验只取最近一对」：只看最后一个结果、再在旧权重上加一步，
+    同一条结果就会每 6 小时被重复学一次，直到顶到上限。这里把全部结果一次拿出来，
+    交给 recompute_weight 算清。
+
+    结果有两个来源：
+      1. 显式回填行：apply_outcome（真实结果）按 apply_attempt_id 连回它的 apply_attempt（预测）。
+      2. 推断套用：expire 把结果直接写在 knowledge.outcome、不落 apply_outcome 行，
+         从 knowledge 表补读；已有显式回填行的经验不走这一支。
+
+    过滤条件一条不动：无效占位（apply_attempt_id=0）、测试账号、待回填（pending）、
+    不适用（not_applicable）、空结果都不算结果。
 
     Returns:
-        [(exp_id, prediction_seq, prediction_uncertainty, outcome_result), ...]
+        [{exp_id, pred_seq, pred_uncertainty, outcome}, ...]（同一条经验可以有多行）
     """
     conn = _get_conn()
     cur = conn.cursor()
@@ -54,8 +71,7 @@ def pair_predictions_with_outcomes():
                 ao.target_id AS exp_id,
                 aa.detail->>'seq' AS pred_seq,
                 aa.detail->>'uncertainty' AS pred_uncertainty,
-                ao.detail->>'result' AS outcome_result,
-                ao.created AS outcome_time
+                ao.detail->>'result' AS outcome_result
             FROM agent_activity ao
             JOIN agent_activity aa
                 ON aa.id::text = ao.detail->>'apply_attempt_id'
@@ -72,14 +88,13 @@ def pair_predictions_with_outcomes():
               AND COALESCE(ao.detail->>'result', '') NOT IN ('pending', '', 'not_applicable')
             UNION ALL
             -- Task532 P-s3: inferred_apply 路径——expire 直接 UPDATE knowledge.outcome
-            -- 不写 apply_outcome 行，原查询配对不到。从 knowledge 表补读（有 outcome
-            -- 且无显式回填行的 exp，与 apply_attempt 按 exp 配对，走下方 per-exp 去重）
+            -- 不写 apply_outcome 行，显式回填配不到。从 knowledge 表补读（有 outcome
+            -- 且无显式回填行的 exp，与 apply_attempt 按 exp 连接）
             SELECT
                 k.id AS exp_id,
                 aa.detail->>'seq' AS pred_seq,
                 aa.detail->>'uncertainty' AS pred_uncertainty,
-                k.outcome AS outcome_result,
-                k.updated AS outcome_time
+                k.outcome AS outcome_result
             FROM knowledge k
             JOIN agent_activity aa
                 ON aa.target_id = k.id
@@ -93,23 +108,14 @@ def pair_predictions_with_outcomes():
                     AND COALESCE(ao2.detail->>'apply_attempt_id', '0') != '0'
                     AND ao2.agent_id NOT IN ('q2-verify', 'test-400', 'test-400-final')
               )
-            ORDER BY exp_id, outcome_time DESC
         """)
         rows = cur.fetchall()
-        # 去重：每个 exp_id 只取最近一对
-        seen = set()
-        pairs = []
-        for exp_id, seq, unc, result, _time in rows:
-            if exp_id in seen:
-                continue
-            seen.add(exp_id)
-            pairs.append({
-                "exp_id": exp_id,
-                "pred_seq": seq or "",
-                "pred_uncertainty": unc or "M",
-                "outcome": result or "pending",
-            })
-        return pairs
+        return [{
+            "exp_id": exp_id,
+            "pred_seq": seq or "",
+            "pred_uncertainty": unc or "M",
+            "outcome": result or "pending",
+        } for exp_id, seq, unc, result in rows]
     finally:
         cur.close()
         conn.close()
@@ -134,8 +140,9 @@ def quantify_deviation(pred_seq: str, pred_uncertainty: str, outcome: str) -> fl
     544 条，std=0）；inferred 由 expire_stale_pendings 按命中≥INFER_MIN_HITS
     推断产出，证据强度低于真实回填 → 取 0.5×0.4 保守系数=0.2，同时满足三条
     硬约束：严格低于 partial 0.3、严格大于 0、0.1 步进档内最大的子 partial 档。
-    weight 变动经 update_calibration_weight 现有 [0.3,2.0] 夹逼自然收敛，
-    不动阈值逻辑（收敛速度仿真实证见 2611192127 output/files/adv-clamp-sim.json）。
+    权重由 recompute_weight 把全部偏差一次算出并夹在 [CALIB_MIN, CALIB_MAX]，
+    不动阈值逻辑（2611192127 当时按单步夹逼做的收敛仿真留档在该任务
+    output/files/adv-clamp-sim.json）。
 
     pred 推荐 = uncertainty in (L, M)（低中不确定=倾向推荐）
     pred 不推荐 = uncertainty = H（高不确定=倾向不推荐）
@@ -165,91 +172,196 @@ def quantify_deviation(pred_seq: str, pred_uncertainty: str, outcome: str) -> fl
     return None  # uncertain/pending/未知枚举：显式跳过，由 run() 计数留痕
 
 
-def compute_new_weight(current: float, deviation: float, weak_mode: bool = True) -> float:
-    """2611230871 抽纯函数：校准权重单步更新（便于测试连续负偏差跌破 0.4）。"""
-    multiplier = 0.1 if weak_mode else 0.3
-    adjustment = deviation * multiplier
-    return max(CALIB_MIN, min(CALIB_MAX, current + adjustment))
+def recompute_weight(deviations) -> float:
+    """由一条经验的全部偏差一次算出校准权重（纯函数，不读库）。
 
-
-def update_calibration_weight(exp_id: int, deviation: float, weak_mode: bool = True):
-    """更新校准因子。
-
-    初始 1.0，偏差累加影响：
-      - 弱校准模式（10-50 配对）：deviation × 0.1（±10% 微调）
-      - 正常模式（>50 配对）：deviation × 0.3（±30% 调整）
-
-    下限 0.3 上限 2.0。
+    为什么这样算：旧做法每轮在当前值上加一步，结果数不变权重也会一路爬到上限。
+    这里改成「平均偏差 + 先验」：
+      - 没有结果时均值是 0，权重是 1.0（不确定）；
+      - 结果越多，先验占比越小，权重才越远离 1.0；
+      - 正负结果相抵时均值是 0，证据矛盾就回到不确定，而不是看谁排在最后。
+    正负两侧分别按到上限、下限的距离等比拉伸，所以结果恒落在 [CALIB_MIN, CALIB_MAX]。
     """
+    mean = sum(deviations) / (len(deviations) + PRIOR_RESULTS)
+    if mean >= 0:
+        weight = 1 + (CALIB_MAX - 1) * mean
+    else:
+        weight = 1 + (1 - CALIB_MIN) * mean
+    return round(weight, 3)
+
+
+def run(exp_ids=None, write: bool = True) -> dict:
+    """按全部结果重算校准权重，返回统计。
+
+    定时任务每 6 小时调一次，所以必须幂等：新权重与库里现值相差不超过
+    WEIGHT_CHANGE_EPSILON 就不写，同一份数据跑多少遍权重都一样。
+
+    exp_ids 给了就只算这几条经验（小范围试用）；write=False 只算不写。
+    返回里 calibrated 是真正写库的条数（预演时恒为 0），would_change 是算出来需要变的条数，
+    changes 按变动幅度从大到小排。
+    """
+    events = collect_outcomes()
+    by_exp = defaultdict(list)
+    for event in events:
+        by_exp[event["exp_id"]].append(event)
+    if exp_ids:
+        wanted = set(exp_ids)
+        by_exp = {exp_id: evs for exp_id, evs in by_exp.items() if exp_id in wanted}
+
+    stats = {
+        "results": sum(len(evs) for evs in by_exp.values()),
+        "experiences": len(by_exp),
+        "signaled_experiences": 0,
+        "no_signal_experiences": 0,
+        "uncertain_skipped": 0,
+        "inferred_signaled": 0,
+        "would_change": 0,
+        "calibrated": 0,
+        "unchanged": 0,
+        "missing": 0,
+        "dry_run": not write,
+        "changes": [],
+    }
+    plans = []
+    for exp_id in sorted(by_exp):
+        deviations = []
+        inferred = 0
+        for event in by_exp[exp_id]:
+            deviation = quantify_deviation(
+                event["pred_seq"], event["pred_uncertainty"], event["outcome"])
+            if deviation is None:
+                stats["uncertain_skipped"] += 1
+                logger.info(f"Layer2: exp[{exp_id}] outcome={event['outcome']!r} 无校准信号，显式跳过")
+                continue
+            deviations.append(deviation)
+            if event["outcome"] == "inferred_apply":
+                inferred += 1
+        if not deviations:
+            stats["no_signal_experiences"] += 1
+            continue
+        stats["signaled_experiences"] += 1
+        stats["inferred_signaled"] += inferred
+        plans.append((exp_id, recompute_weight(deviations), len(deviations)))
+
     conn = _get_conn()
     cur = conn.cursor()
     try:
-        cur.execute(
-            "SELECT calibration_weight FROM knowledge WHERE id = %s", (exp_id,)
-        )
-        row = cur.fetchone()
-        if not row:
-            return None
-        current = float(row[0] or 1.0)
-
-        # 弱校准模式：偏差影响 ×0.1；正常模式 ×0.3
-        multiplier = 0.1 if weak_mode else 0.3
-        new_weight = compute_new_weight(current, deviation, weak_mode)
-
-        if abs(new_weight - current) > 0.001:
+        current = {}
+        if plans:
             cur.execute(
-                "UPDATE knowledge SET calibration_weight = %s, updated = NOW() WHERE id = %s",
-                (new_weight, exp_id),
-            )
+                "SELECT id, calibration_weight FROM knowledge WHERE id = ANY(%s)",
+                ([plan[0] for plan in plans],))
+            current = {row[0]: float(row[1] or 1.0) for row in cur.fetchall()}
+        for exp_id, new_weight, signal_count in plans:
+            if exp_id not in current:
+                stats["missing"] += 1
+                continue
+            old_weight = current[exp_id]
+            if abs(new_weight - old_weight) <= WEIGHT_CHANGE_EPSILON:
+                stats["unchanged"] += 1
+                continue
+            stats["changes"].append({
+                "exp_id": exp_id, "old": old_weight, "new": new_weight, "signals": signal_count})
+        stats["changes"].sort(key=lambda c: (-abs(c["new"] - c["old"]), c["exp_id"]))
+        stats["would_change"] = len(stats["changes"])
+        if write and stats["changes"]:
+            for change in stats["changes"]:
+                cur.execute(
+                    "UPDATE knowledge SET calibration_weight = %s, updated = NOW() WHERE id = %s",
+                    (change["new"], change["exp_id"]))
+                logger.info(
+                    f"Layer2: exp[{change['exp_id']}] calibration_weight "
+                    f"{change['old']:.3f} → {change['new']:.3f} (signals={change['signals']})")
             conn.commit()
-            logger.info(f"Layer2: exp[{exp_id}] calibration_weight {current:.3f} → {new_weight:.3f} (deviation={deviation}, {'弱' if weak_mode else '正常'}模式)")
-        return new_weight
-    except Exception as e:
-        logger.warning(f"Layer2: 更新 exp[{exp_id}] 校准因子失败: {e}")
-        conn.rollback()
-        return None
+            stats["calibrated"] = len(stats["changes"])
     finally:
         cur.close()
         conn.close()
 
+    logger.info(
+        f"Layer2: 结果事件 {stats['results']} 条 / 经验 {stats['experiences']} 条 / "
+        f"需变动 {stats['would_change']} 条 / 写库 {stats['calibrated']} 条"
+        f"{'' if write else '（预演）'}")
+    return stats
 
-def run() -> dict:
-    """批量校准：跑配对→量化→更新。返回统计。
 
-    2611192127 #973: inferred_apply 进弱正轨道（+0.2）；uncertain/pending/
-    未知 outcome 显式 skip 计数（quantify_deviation 返回 None），不再 0.0 静默丢。
+def _histogram(weights) -> dict:
+    """把一组权重按固定分档计数（档名见 HISTOGRAM_BINS，末档含上限）。"""
+    counts = {label: 0 for _, label in HISTOGRAM_BINS}
+    for weight in weights:
+        for upper, label in HISTOGRAM_BINS:
+            if weight < upper:
+                counts[label] += 1
+                break
+        else:
+            counts[HISTOGRAM_BINS[-1][1]] += 1
+    return counts
+
+
+def load_all_weights(cur) -> dict:
+    """读全库当前的 (id, calibration_weight)。直方图和回滚导出共用这一次读取。
+
+    权重按数据库给的文本原样返回、不做浮点格式化：回滚导出要能一字不差地盖回去。
     """
-    pairs = pair_predictions_with_outcomes()
-    pair_count = len(pairs)
+    cur.execute("SELECT id, calibration_weight::text FROM knowledge ORDER BY id")
+    return {row[0]: row[1] for row in cur.fetchall()}
 
-    # 冷启动判断
-    if pair_count < COLD_START_NO_CALIB:
-        logger.info(f"Layer2: 配对数 {pair_count} < {COLD_START_NO_CALIB}, 冷启动不校准")
-        return {"pairs": pair_count, "calibrated": 0, "mode": "cold_start_no_calib",
-                "inferred_calibrated": 0, "uncertain_skipped": 0}
 
-    weak_mode = pair_count < COLD_START_WEAK
-    mode = "weak" if weak_mode else "normal"
-    logger.info(f"Layer2: 配对数 {pair_count}, {'弱' if weak_mode else '正常'}校准模式")
+def export_weights_csv(path: str, weights: dict) -> int:
+    """把全库当前权重写成 CSV（表头 id,calibration_weight），供回滚。
 
-    calibrated = 0
-    inferred_calibrated = 0
-    uncertain_skipped = 0
-    for p in pairs:
-        deviation = quantify_deviation(p["pred_seq"], p["pred_uncertainty"], p["outcome"])
-        if deviation is None:
-            uncertain_skipped += 1
-            logger.info(f"Layer2: exp[{p['exp_id']}] outcome={p['outcome']!r} 无校准信号，显式跳过")
-            continue
-        result = update_calibration_weight(p["exp_id"], deviation, weak_mode=weak_mode)
-        if result is not None:
-            calibrated += 1
-            if p["outcome"] == "inferred_apply":
-                inferred_calibrated += 1
+    空值写成空格子而不是 1.0：回滚时要把「原本是空」也恢复成空。
+    返回写出的数据行数。
+    """
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["id", "calibration_weight"])
+        for exp_id, weight in weights.items():
+            writer.writerow([exp_id, "" if weight is None else weight])
+    return len(weights)
 
-    return {"pairs": pair_count, "calibrated": calibrated, "mode": mode,
-            "inferred_calibrated": inferred_calibrated,
-            "uncertain_skipped": uncertain_skipped}
+
+def print_report(stats: dict, weights_before: dict) -> None:
+    """把一次重算打印成报告。预演和写库用同一份。
+
+    先说会动多少条，再列变动最大的前几条，最后给改前改后的分布——
+    判断「权重还顶不顶在上限」看的就是这张直方图。直方图口径固定为全库，
+    改后 = 全库现值换成这次算出的新值。
+    """
+    after = dict(weights_before)
+    for change in stats["changes"]:
+        after[change["exp_id"]] = change["new"]
+    def as_float(weight):
+        return float(weight) if weight not in (None, "") else 1.0
+
+    hist_before = _histogram([as_float(w) for w in weights_before.values()])
+    hist_after = _histogram([as_float(w) for w in after.values()])
+
+    print(f"Layer2 校准权重重算 · {'写库' if not stats['dry_run'] else '预演（不写库）'}")
+    print(f"直方图口径：全库 knowledge 行 {len(weights_before)} 条")
+    print(f"结果事件 {stats['results']} 条，涉及经验 {stats['experiences']} 条"
+          f"（有信号 {stats['signaled_experiences']} 条，无信号 {stats['no_signal_experiences']} 条）；"
+          f"无信号跳过的结果 {stats['uncertain_skipped']} 条，推断套用弱正 {stats['inferred_signaled']} 条")
+    print(f"会变动的经验：{stats['would_change']} 条"
+          f"（已写库 {stats['calibrated']} 条，未变动 {stats['unchanged']} 条，"
+          f"库里已无此行 {stats['missing']} 条）")
+    shown = stats["changes"][:TOP_CHANGES_SHOWN]
+    if len(stats["changes"]) > len(shown):
+        print(f"按变动幅度取前 {TOP_CHANGES_SHOWN} 条（共 {len(stats['changes'])} 条）")
+    print("exp_id          旧值      新值      信号数")
+    for change in shown:
+        print(f"{change['exp_id']:<15} {change['old']:<9.3f} {change['new']:<9.3f} {change['signals']}")
+    print("分布直方图（改前 → 改后）")
+    for _, label in HISTOGRAM_BINS:
+        print(f"  {label:<10} {hist_before[label]:>8} → {hist_after[label]:>8}")
+
+
+def _parse_ids(text: str, parser) -> list:
+    """把 --ids 的逗号串解析成整数列表。写了却解析不了就直接报错，不猜。"""
+    try:
+        return [int(part) for part in text.split(",") if part.strip()]
+    except ValueError:
+        parser.error(f"--ids 只能是逗号分隔的经验编号，收到：{text}")
 
 
 def flag_needs_review():
@@ -306,6 +418,7 @@ def consolidate_expired(dry_run: bool = True):
               再追加一行 agent_activity（action=unretire, detail 记恢复原因）——可逆。
 
     dry_run=True（默认）：只算不写，输出会退条数、结果数分布、前 20 条清单。
+    出错时返回的键和成功时一样全（计数为 0）并多一个 error：调用方不用先判断形状再去读数。
     """
     conn = _get_conn()
     cur = conn.cursor()
@@ -351,75 +464,64 @@ def consolidate_expired(dry_run: bool = True):
                       for c in sorted(eligible, key=lambda x: x["weight"])[:20]],
         }
     except Exception as e:
-        logger.warning(f"Layer2 consolidate_expired 失败: {e}")
+        logger.exception("Layer2 consolidate_expired 失败")
         conn.rollback()
-        return {"dry_run": dry_run, "error": str(e)}
+        return {
+            "dry_run": dry_run,
+            "candidates_below_threshold": 0,
+            "would_retire": 0,
+            "blocked_low_results": 0,
+            "top20": [],
+            "error": str(e),
+        }
     finally:
         cur.close()
         conn.close()
 
 
 def run_full():
-    """跑完整 Layer2 + 抽查 + 淘汰（供 crucible 后调用）。"""
-    calib_result = run()
-    review_result = flag_needs_review()
-    consolidate_result = consolidate_expired()
+    """跑完整 Layer2 + 抽查 + 退役预演（供 crucible 定时任务调用）。
+
+    退役只预演：真退役要用户点头，这里不提供打开它的入口。
+    """
     return {
-        "calibration": calib_result,
-        "needs_review": review_result,
-        "consolidation": consolidate_result,
+        "calibration": run(),
+        "needs_review": flag_needs_review(),
+        "consolidation": consolidate_expired(dry_run=True),
     }
 
 
-def _self_test():
-    """场景断言（含 2611192127 #973 新语义）。"""
-    print("=== layer2_calibrate self_test ===")
+def main(argv=None) -> int:
+    """命令行入口：默认预演，--write 才写库。返回退出码。"""
+    parser = argparse.ArgumentParser(
+        description="Layer2 校准权重重算：由每条经验的全部结果一次算出权重。")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="只算不写（默认）")
+    mode.add_argument("--write", action="store_true", help="把算出的新权重写进库")
+    parser.add_argument("--ids", default="", help="只处理这几条经验，逗号分隔，例如 1,2,3")
+    parser.add_argument("--export-csv", metavar="PATH",
+                        help="把全库当前 (id, calibration_weight) 导出成 CSV，供回滚")
+    args = parser.parse_args(argv)
+    exp_ids = _parse_ids(args.ids, parser)
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-    # 场景1: 假阳性（推荐但失败）
-    d = quantify_deviation("ABAA", "L", "failed")
-    assert d == -1.0, f"假阳性应=-1.0, 得到 {d}"
-    print(f"  ✅ 假阳性: deviation={d}")
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        weights_before = load_all_weights(cur)
+        cur.close()
+    finally:
+        conn.close()
 
-    # 场景2: 正确（推荐且成功）
-    d = quantify_deviation("ABAA", "L", "success")
-    assert d == 1.0, f"正确应=1.0, 得到 {d}"
-    print(f"  ✅ 正确: deviation={d}")
+    if args.export_csv:
+        exported = export_weights_csv(args.export_csv, weights_before)
+        print(f"已导出当前全部权重 {exported} 行 → {args.export_csv}")
 
-    # 场景3: 假阴性（没推荐但成功）
-    d = quantify_deviation("DDDD", "H", "success")
-    assert d == -0.5, f"假阴性应=-0.5, 得到 {d}"
-    print(f"  ✅ 假阴性: deviation={d}")
-
-    # 场景4: pending 显式跳过（2611192127 #973：原 0.0 静默丢改 None 计数）
-    d = quantify_deviation("ABAA", "M", "pending")
-    assert d is None, f"pending应=None(显式跳过), 得到 {d}"
-    print(f"  ✅ pending 显式跳过: deviation={d}")
-
-    # 场景5: inferred_apply 弱正（2611192127 #973）
-    d = quantify_deviation("ABAA", "M", "inferred_apply")
-    assert d == INFERRED_WEAK_POSITIVE, f"inferred_apply应={INFERRED_WEAK_POSITIVE}, 得到 {d}"
-    print(f"  ✅ inferred_apply 弱正: deviation={d}")
-
-    # 场景6: uncertain 显式跳过（2611192127 #973 核心目标②）
-    d = quantify_deviation("ABAA", "M", "uncertain")
-    assert d is None, f"uncertain应=None(显式跳过), 得到 {d}"
-    print(f"  ✅ uncertain 显式跳过: deviation={d}")
-
-    # 场景7: 脏值（大小写混合）不升格，显式跳过
-    d = quantify_deviation("ABAA", "M", "Success")
-    assert d is None, f"脏值应=None(显式跳过), 得到 {d}"
-    print(f"  ✅ 脏值显式跳过: deviation={d}")
-
-    # 配对引擎跑通（查现有数据）
-    pairs = pair_predictions_with_outcomes()
-    print(f"  ✅ 配对引擎: {len(pairs)} 对")
-
-    # run() 跑通
-    result = run()
-    print(f"  ✅ run(): {result}")
-
-    print("=== self_test 全通过 ===")
+    stats = run(exp_ids=exp_ids, write=args.write)
+    print_report(stats, weights_before)
+    return 0
 
 
 if __name__ == "__main__":
-    _self_test()
+    raise SystemExit(main())

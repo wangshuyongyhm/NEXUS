@@ -15,6 +15,7 @@ import anyio
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from nexusos_gate.gate_engine import check as gate_engine_check
 from nexusos_xdr import dispatchd
 from nexusos_xdr import task_state
 
@@ -23,7 +24,7 @@ logger = logging.getLogger("nexusos-xdr.mcp")  # 保持宿主 logger 名（观�
 
 def register_routes(mcp) -> None:
     """显式注册 HTTP 任务 API 五端点（mcp_server 启动处调用，mcp.run 前）。
-    （Task 1384 +/task/{id}/ack：done 总结消费回执。）
+    （Task 1384 +/task/{id}/ack：done 总结消费回执。任务 2612230025 +/gate/check：门禁表 HTTP 通道。）
 
     契约：调用一次；🔴 非幂等（重复注册双路由）。
     """
@@ -35,7 +36,7 @@ def register_routes(mcp) -> None:
     mcp.custom_route("/task_state", methods=["GET"])(http_task_state_list)
     mcp.custom_route("/cancel/{task_id}", methods=["POST"])(
         _origin_wrap(http_cancel, "cancel", 19998))
-    # P0-1 ACK 链（task 2611111762）：投递回执（执行者第一动作）+ steer 登记
+    # P0-1 ACK 链（任务 2611111762）：投递回执（执行者第一动作）+ steer 登记
     mcp.custom_route("/ack", methods=["POST"])(
         _origin_wrap(http_ack, "ack_delivery", 19998))
     mcp.custom_route("/steer", methods=["POST"])(http_steer_register)
@@ -43,6 +44,64 @@ def register_routes(mcp) -> None:
         _origin_wrap(http_task_ack, "ack", 19998))
     # 2611239003：签收/延后两个开关的只读状态
     mcp.custom_route("/ack_policy_stats", methods=["GET"])(http_ack_policy_stats)
+    # 2612230025：门禁表 HTTP 通道——与 MCP gate_check 同引擎同返回结构，让没有 MCP 的 Agent 也能 curl 过门禁
+    mcp.custom_route("/gate/check", methods=["POST"])(
+        _origin_wrap(http_gate_check, "gate_check", 19998))
+
+
+async def http_gate_check(request: Request) -> JSONResponse:
+    """POST /gate/check — 过场景门禁（任务 2612230025：透传 gate_engine.check，HTTP 层零重复）。
+
+    Body: {"scenario":"init","context":{"agent":"…","role":"…","session_id":"…"},"agent":"可选"}
+    返回: 引擎原样 {passed, failures, hard_fails, warns, manual}（与 MCP gate_check 同结构）。
+    状态码: 200 引擎判定（passed 真假都走 200，调用方看 passed）；
+           400 请求本身坏（非 JSON / 非对象 / 缺 scenario / context 非对象）；
+           422 引擎按「语义缺失」拒绝——按结构判（2612230106，不再看 failure 文案）：
+               scenario_known is False（场景不存在/退役）或 missing_context 非空（必填 context 缺失）；
+           500 其它异常。老引擎结果没有这两个键时按 200 透传（兼容）。
+    vault_root 契约复用 MCP gate_check 的 resolve_gate_vault_root（context 显式 > env > 包位置推导）；
+    引擎内建落 gate_check 事件与 on_pass 钩子，这里不重复。同步引擎必须 anyio.to_thread 包（同 dispatch handler）。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "无效 JSON"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "body 需是 JSON 对象"}, status_code=400)
+    scenario = str(body.get("scenario", "") or "").strip()
+    if not scenario:
+        return JSONResponse({"error": "缺少 scenario"}, status_code=400)
+    context = body.get("context") or {}
+    if not isinstance(context, dict):
+        return JSONResponse({"error": "context 需是 JSON 对象"}, status_code=400)
+    # agent 解析链与 MCP gate_check 同款：body.agent > context.agent/source/caller > unknown
+    agent = str(body.get("agent", "") or context.get("agent") or context.get("source")
+                or context.get("caller") or "unknown")
+
+    def _gate_sync():
+        try:
+            from nexusos_xdr._vault_env import resolve_gate_vault_root
+            vr_ok, vr = resolve_gate_vault_root(context)
+            if not vr_ok:
+                return {"passed": False, "error": vr,
+                        "failures": [{"id": "VAULT_ROOT", "status": "fail", "severity": "REJECT", "detail": vr}],
+                        "hard_fails": [], "warns": []}
+        except Exception as vre:  # noqa: BLE001 — 契约防线自身异常也按失败返回，不裸 500
+            return {"passed": False, "error": f"vault_root 契约防线异常: {vre}",
+                    "failures": [{"detail": f"vault_root 契约防线异常: {vre}"}], "hard_fails": [], "warns": []}
+        return gate_engine_check(scenario, context, agent=agent)
+
+    try:
+        result = await anyio.to_thread.run_sync(_gate_sync)
+    except Exception as e:
+        logger.exception("HTTP /gate/check 异常")
+        return JSONResponse({"error": str(e)}, status_code=500)
+    # 2612230106：结构判（替代 B 单的 failure 文案启发式——文案一演进，422 会静默退化成 200）：
+    #   scenario_known is False → 场景不存在/退役；missing_context 非空 → 必填 context 缺失。
+    # 引擎老版本没有这两个键时按 200 透传（passed 真假调用方自己看）。
+    if result.get("scenario_known") is False or result.get("missing_context"):
+        return JSONResponse(result, status_code=422)
+    return JSONResponse(result)
 
 
 async def http_ack_policy_stats(request: Request) -> JSONResponse:
@@ -72,8 +131,11 @@ async def http_task_ack(request: Request) -> JSONResponse:
     """POST /task/{task_id}/ack — done 总结消费回执（Task 1384）。
 
     body: {"agent": 主控名, "key_points": ["复述小弟总结要点", ...]}
-    校验：agent 非空；key_points ≥1 条非空；任务存在且 DONE。
-    写入：state.acked=true + state.ack={agent, key_points, ts}。
+    校验：agent 非空；key_points ≥1 条非空；任务存在且 DONE；被交卷门禁硬拦
+    且没清账的（结束原因 gate_blocked）拒绝，响应里写明被哪几项拦了、怎样清账
+    （2612111838 第四件，HTTP 409）。
+    写入：state.acked=true + state.signoff={agent, key_points, ts}（2611239907 起签收写
+    signoff；ack 字段留给投递回执）。
     """
     try:
         task_id = request.path_params["task_id"]
@@ -97,6 +159,17 @@ async def http_task_ack(request: Request) -> JSONResponse:
             return JSONResponse(
                 {"error": f"任务状态 {state.get('status')} 非 DONE——ack 仅面向 done 总结"},
                 status_code=400)
+        # 2612111838 第四件：被交卷门禁硬拦、还没清账的单不能直接签收。
+        # 硬拦不动 status（终态集合别处写死），所以这些单在「DONE 且未签收」里看起来
+        # 和正常完成的一模一样——只在这里（签收动作本身）拦：说清被哪几项拦了、怎样清账。
+        # 不把它们从 list_unacked 里拿掉：派单门禁 D9 只消费那份清单，语义不能变。
+        _hold_1838 = task_state.ack_hold(state)
+        if _hold_1838:
+            logger.warning(f"[2612111838] {task_id} 签收被拒：交卷被硬拦未清账（"
+                           f"{','.join(r.get('id') or '?' for r in _hold_1838['rejects'])}）")
+            return JSONResponse(
+                {"ok": False, "rejected": True, "task_id": task_id, **_hold_1838},
+                status_code=409)
         # === 2611239003：签收必须由派单的人（第二层）===
         _ack_via9003 = {}
         # 出示派单方自己的检索凭据（X-Credential）→ 持有者必须等于台账 caller 且 caller 在主控名单；
@@ -363,7 +436,9 @@ async def http_task_status(request: Request) -> JSONResponse:
             task_state.record_poll(task_id)
         except Exception as _pe:
             logger.warning(f"[Task514] record_poll 失败（不阻断查询）: {_pe}")
-        return JSONResponse(result)
+        # 2612120000：本端点不带凭据就能调（监控/其他 Agent 依赖），响应过对外视图，
+        # 凭据类字段不出进程（dispatchd.check_status 已过同一视图，这里再过一遍是幂等保险）
+        return JSONResponse(task_state.public_task_view(result))
     except dispatchd.DispatchError as e:
         return JSONResponse({"error": e.message}, status_code=e.status_code)
 
@@ -404,6 +479,11 @@ async def http_task_state_list(request: Request) -> JSONResponse:
             recent = task_state.list_recent(limit=20)
             return active, recent
         active, recent = await anyio.to_thread.run_sync(_ts_list)
+        # 2612120000：本端点不带凭据就能调，active/recent 每行过对外视图——
+        # 凭据类字段不出进程；进程内 list_active/list_recent 本身不动（巡检、回调、
+        # 门禁插件共用的还是全量台账）
+        active = [task_state.public_task_view(t) for t in active]
+        recent = [task_state.public_task_view(t) for t in recent]
         try:
             _blocked = await anyio.to_thread.run_sync(_blocked_summary)
         except Exception:
@@ -439,6 +519,8 @@ async def http_cancel(request: Request) -> JSONResponse:
         return JSONResponse(result)
     except dispatchd.DispatchError as e:
         return JSONResponse({"error": e.message}, status_code=e.status_code)
+    except ValueError as e:   # 任务 2612300100：状态机拒绝（撞终态）兜底成 409，不裸穿 500
+        return JSONResponse({"error": str(e)}, status_code=409)
 
 
 
@@ -449,4 +531,3 @@ from nexusos_xdr.callback import (  # noqa: E402  Task618 shim
     http_callback,
     register_routes as _callback_register_routes,
 )
-

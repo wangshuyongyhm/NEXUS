@@ -62,7 +62,12 @@ PROCESSED_CAP = 500
 #     r"xdr-[a-z0-9]+-\d+-[a-f0-9]+|回\s*[a-z0-9]+\s*[：:]", re.IGNORECASE)
 INSTRUCTION_RE = re.compile(
     r"APPROVE|REJECT|按\s*[A-Ca-c1-3]|选项\s*[0-9]|"
-    r"xdr-[a-z0-9]+-\d+-[a-f0-9]+|回\s*[a-z0-9]+\s*[：:]", re.IGNORECASE)
+    r"xdr-[a-z0-9]+-\d+-[a-f0-9]+|回\s*[a-z0-9]+\s*[：:]|"
+    # 2611270087：中文决定词紧跟完整申请编号（如「同意 REQ-1234abcd」）也算指令形态——
+    # 回信里这么写要被归成指令去解析，不能被静默留档。中文这一支也锚行首：正文里
+    # 引用的原文（行首是 > / │ / ·）不算本人的话，「同意的话…」这种不带编号的也不算。
+    r"^[ \t\u3000]*(?:不同意|同意|批准|拒绝)\s*[：:]?\s*REQ-[0-9a-f]{8}",
+    re.IGNORECASE | re.MULTILINE)
 AGENT_MENTION_RE = re.compile(r"回\s*([a-z0-9]+)\s*[：:]", re.IGNORECASE)
 
 # 2611230844：系统外发邮件的来源标记头（notify_push.EmailChannel 每封都带；头名/值与发信端同名常量一致）。
@@ -89,7 +94,13 @@ REPLY_SUBJECT_RE = re.compile(r"^\s*(?:re|回复)\s*[:：]", re.IGNORECASE)
 FORWARD_SUBJECT_RE = re.compile(r"^\s*(?:re\s*[:：]\s*)?(?:fwd|fw|转发)\s*[:：]", re.IGNORECASE)
 # 正文里「明确」的同意/拒绝：某一行以 APPROVE / REJECT 开头（后面可跟申请编号等）。行首锚定是为了
 # 不误吃系统邮件里的指引句（「回复 APPROVE 或 REJECT」「…或「APPROVE」」都在句子中间）。
-EXPLICIT_APPROVAL_RE = re.compile(r"^[ \t\u3000]*(?:APPROVE|REJECT)(?![A-Za-z])", re.IGNORECASE | re.MULTILINE)
+# 2611270087：中文词也在这里认，但多两道保险——词后面不能紧跟汉字（「同意的话…」不算），
+# 同一行还必须带着完整的申请编号（中文的「同意」在普通句子里太常见，不靠编号锁不住）。
+# 英文那一支与改之前逐字相同。
+EXPLICIT_APPROVAL_RE = re.compile(
+    r"^[ \t\u3000]*(?:(?:APPROVE|REJECT)(?![A-Za-z])"
+    r"|(?:不同意|同意|批准|拒绝)(?![\u4e00-\u9fff])[^\n]*REQ-[0-9a-f]{8}(?![0-9a-f]))",
+    re.IGNORECASE | re.MULTILINE)
 
 
 def _load_cred(path: Path) -> dict:
@@ -238,7 +249,33 @@ def _is_reply(headers, subject) -> bool:
 
 # ---------------- 回信里的 APPROVE / REJECT 作用到敏感操作申请（Task 2611230872） ----------------
 REQ_ID_RE = re.compile(r"REQ-[0-9a-f]{8}(?![0-9a-f])")
-DECISION_LINE_RE = re.compile(r"^[ \t\u3000]*(APPROVE|REJECT)(?![A-Za-z])", re.IGNORECASE)
+# 2611270087：回信也认中文——行首「同意 / 批准」→ 批准，「拒绝 / 不同意」→ 拒绝。
+# 中文那一支多一道保险：词后面不能紧跟汉字（「同意的话…」「同意了…」不算决定），
+# 且那一行必须同时带着完整的申请编号（见 parse_req_decisions）。英文那一支与改之前逐字相同。
+# 「不同意」放最前：整词优先，否则会在「不」字上试「同意」失败后误判。
+_CN_DECISION_WORDS = "不同意|同意|批准|拒绝"
+_DECISION_LINE_RE = (
+    r"^[ \t\u3000]*(?:(?P<en>APPROVE|REJECT)(?![A-Za-z])"
+    r"|(?P<cn>" + _CN_DECISION_WORDS + r")(?![\u4e00-\u9fff]))"
+)
+DECISION_LINE_RE = re.compile(_DECISION_LINE_RE, re.IGNORECASE)
+
+# ---------------- 回信里的批次决定（任务 2612111840，用户 2026-12-11 第 8 条） ----------------
+# 申请号的判定（上面那几行）一个字不动；批次决定另写一套，三道关照旧：必须是回信、决定在行首、
+# 批次号格式严格（与 sensitive_ops.BATCH_ID_RE 同一个口径：小写字母、数字、连字符，3 到 40 位）。
+# 认的写法：行首「批准 / 同意 / 拒绝 / 不同意」后接「批次」和批次号；行首 APPROVE 或 REJECT
+# 后接 BATCH 和批次号（英文不分大小写，但批次号本身必须是小写）。
+# 「不同意」排在「同意」前面：整词优先。中文决定词后面直接要求跟「批次」，不用 \w。
+BATCH_ID_TOKEN = r"[a-z0-9][a-z0-9-]{2,39}(?![a-z0-9-])"
+BATCH_DECISION_LINE_RE = re.compile(
+    r"^[ \t\u3000]*(?:(?P<en>APPROVE|REJECT)(?![A-Za-z])[ \t\u3000]*BATCH(?![A-Za-z])[ \t\u3000]*(?P<bid_en>" + BATCH_ID_TOKEN + r")"
+    r"|(?P<cn>不同意|同意|批准|拒绝)[ \t\u3000]*[：:]?[ \t\u3000]*批次[ \t\u3000]*[：:]?[ \t\u3000]*(?P<bid_cn>" + BATCH_ID_TOKEN + r"))",
+    re.IGNORECASE)
+BATCH_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,39}$")
+# 回信分类用：正文里有一行以中文批次决定开头（英文的「APPROVE BATCH」行首就是 APPROVE，
+# EXPLICIT_APPROVAL_RE 已经认得）。只认行首，引用行（> / │ / ·）不算。
+BATCH_CN_LINE_RE = re.compile(
+    r"^[ \t\u3000]*(?:不同意|同意|批准|拒绝)[ \t\u3000]*[：:]?[ \t\u3000]*批次", re.MULTILINE)
 
 
 def parse_req_decisions(subject, headers, body) -> list:
@@ -255,7 +292,14 @@ def parse_req_decisions(subject, headers, body) -> list:
         m = DECISION_LINE_RE.match(line)
         if not m:
             continue
-        decision = "approve" if m.group(1).upper() == "APPROVE" else "reject"
+        if m.group("en"):
+            decision = "approve" if m.group("en").upper() == "APPROVE" else "reject"
+        else:
+            # 2611270087：中文那一支——这一行必须同时带着完整的申请编号，否则什么都不做
+            # （「同意」太常见；没有编号也不知道批准的是哪一条）。
+            if not REQ_ID_RE.search(line):
+                continue
+            decision = "approve" if m.group("cn") in ("同意", "批准") else "reject"
         for rid in REQ_ID_RE.findall(line):
             out.append((rid, decision))
     return out
@@ -289,6 +333,82 @@ def apply_decisions(decisions, subject: str, execute: bool = True) -> dict:
             stats["details"].append(f"{rid} 忽略（当前状态 {cur or '不存在'}）")
     return stats
 
+def parse_batch_decisions(subject, headers, body) -> list:
+    """纯函数：从回信正文里收 [(批次号, 'approve'|'reject')]。
+
+    三道关与 parse_req_decisions 相同：①必须是回信；②决定必须在行首；③批次号格式严格。
+    这封询问邮件自己写「· 批准批次 X」给人照抄，行首是圆点，所以喂回这里解析不出任何决定。
+    """
+    if not _is_reply(headers, subject):
+        return []
+    out = []
+    for line in str(body or "").splitlines():
+        m = BATCH_DECISION_LINE_RE.match(line)
+        if not m:
+            continue
+        bid = m.group("bid_en") or m.group("bid_cn")
+        if not BATCH_ID_RE.match(bid):
+            continue                    # 英文那一支不分大小写地匹配，但批次号本身必须是小写
+        decision = "approve" if (m.group("en") or "").upper() == "APPROVE" or m.group("cn") in ("同意", "批准") else "reject"
+        out.append((bid, decision))
+    return out
+
+
+def apply_batch_decisions(decisions, subject: str, execute: bool = True) -> dict:
+    """把回信里的批次决定作用到批次文件与申请台账。
+
+    批准：批次改成已批准，它名下待批的申请逐条批准（写法与逐条批准相同）。
+    拒绝：批次撤销，它名下待批的申请逐条拒绝。
+    批次号对不上任何已声明的批次、或者已经处理过：只记一条提示，不报错——与「申请号未知」的处理一致。
+    做成了（批准或拒绝）往总线广播一条；没做成、干跑都不广播。
+    """
+    stats = {"batch_applied": 0, "batch_ignored": 0, "batch_details": []}
+    if not decisions:
+        return stats
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
+        import sensitive_ops as _so          # noqa: E402  与守卫同一份实现
+    except Exception as exc:
+        stats["batch_details"].append(f"敏感操作模块不可用: {type(exc).__name__}")
+        return stats
+    note = f"用户邮件回信: {str(subject or '')[:40]}"
+    for bid, decision in decisions:
+        batches = _so.load_batches()
+        cur = (batches.get(bid) or {}).get("status")
+        if decision == "approve":
+            if cur != "declared" or not _so.batch_live(batches.get(bid)):
+                if execute:
+                    _post_event(f"邮件回信提到无法批准的批次: {bid}（当前状态 {cur or '不存在'}）")
+                stats["batch_ignored"] += 1
+                stats["batch_details"].append(f"批次 {bid} 忽略（当前状态 {cur or '不存在'}）")
+                continue
+            if execute:
+                _rec, _err, _done = _so.batch_approve(bid, note=note, actor="email-reply")
+                stats["batch_details"].append(f"批次 {bid} -> approve，逐条批准 {len(_done)} 条: {_err or ''}")
+                if not _err:
+                    # 做成了才广播：谁、哪个批次、授权来源（这封回信）。函数在 sensitive_ops 里，测试里换成假的。
+                    _so.broadcast_batch("approve", _rec, "email-reply", note, sender=AGENT_SELF)
+            else:
+                stats["batch_details"].append(f"批次 {bid} -> approve（干跑，未写）")
+            stats["batch_applied"] += 1
+        else:
+            if cur not in ("declared", "approved"):
+                if execute:
+                    _post_event(f"邮件回信提到无法拒绝的批次: {bid}（当前状态 {cur or '不存在'}）")
+                stats["batch_ignored"] += 1
+                stats["batch_details"].append(f"批次 {bid} 忽略（当前状态 {cur or '不存在'}）")
+                continue
+            if execute:
+                _rec, _err = _so.batch_revoke(bid, note=note, actor="email-reply", reject_pending=True)
+                stats["batch_details"].append(f"批次 {bid} -> reject: {_err or '已撤销'}")
+                if not _err:
+                    _so.broadcast_batch("reject", _rec, "email-reply", note, sender=AGENT_SELF)
+            else:
+                stats["batch_details"].append(f"批次 {bid} -> reject（干跑，未写）")
+            stats["batch_applied"] += 1
+    return stats
+
+
 def classify_inbound(sender, headers, subject, body, to_addr) -> tuple:
     """纯函数判定一封来信（不连网）→ (类别, 指令文本)。
 
@@ -310,7 +430,10 @@ def classify_inbound(sender, headers, subject, body, to_addr) -> tuple:
     if not reply and _origin_header(headers) == ORIGIN_SYSTEM:
         return "system", ""
     combined = f"{subject or ''}\n{body or ''}".strip()
-    if EXPLICIT_APPROVAL_RE.search(str(body or "")):
+    # 2612111840：行首的中文批次决定（「批准批次 X」「拒绝批次 X」）也算明确决定，要走到解析那一步。
+    # 英文的「APPROVE BATCH X」行首就是 APPROVE，上面那条正则已经认得。
+    # 解析、分类两处一起改：只改解析的话，这种回信会被归成非指令静默留档（MEM#131001）。
+    if EXPLICIT_APPROVAL_RE.search(str(body or "")) or BATCH_CN_LINE_RE.search(str(body or "")):
         return "instruction", combined
     if not reply and str(subject or "").strip().startswith(SYSTEM_SUBJECT_PREFIXES):
         return "system", ""
@@ -405,12 +528,26 @@ def poll_once(state_path: Path = STATE_FILE_DEFAULT,
                 counts["system"] += 1
             elif category == "instruction":
                 # Task 2611230872：先看这封回信是不是在批/拒敏感操作申请；是就到此为止
+                # 任务 2612111840：再看是不是在批/拒一个批次。两类决定都先解析，作用到台账后
+                # 不再路由、不唤醒 Agent。原写法（只认申请号那一种）照 MEM#120293 第 ④ 条保留在这里：
+                # _decisions = parse_req_decisions(subject, msg, body)
+                # if _decisions:
+                #     _stats = apply_decisions(_decisions, subject, execute)
+                #     counts["instructions"] += 1
+                #     counts["last_route"] = {"kind": "req_decision", **_stats}
+                #     _archive(f"[回信决定] {subject[:80]} | {_stats['details'][:3]}", state, execute)
+                #     state["last_uid"] = max(int(state.get("last_uid") or 0), uid)
+                #     continue
                 _decisions = parse_req_decisions(subject, msg, body)
-                if _decisions:
-                    _stats = apply_decisions(_decisions, subject, execute)
+                _bdecisions = parse_batch_decisions(subject, msg, body)
+                if _decisions or _bdecisions:
+                    _stats = (apply_decisions(_decisions, subject, execute) if _decisions
+                              else {"applied": 0, "ignored": 0, "details": []})
+                    _bstats = apply_batch_decisions(_bdecisions, subject, execute) if _bdecisions else {}
                     counts["instructions"] += 1
-                    counts["last_route"] = {"kind": "req_decision", **_stats}
-                    _archive(f"[回信决定] {subject[:80]} | {_stats['details'][:3]}", state, execute)
+                    counts["last_route"] = {"kind": "batch_decision" if _bdecisions else "req_decision", **_stats, **_bstats}
+                    _shown = (_stats.get("details") or [])[:3] + (_bstats.get("batch_details") or [])[:3]
+                    _archive(f"[回信决定] {subject[:80]} | {_shown}", state, execute)
                     state["last_uid"] = max(int(state.get("last_uid") or 0), uid)
                     continue
                 if execute:

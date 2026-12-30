@@ -20,7 +20,7 @@ import fcntl
 import logging
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger("task_state")
 
@@ -68,6 +68,15 @@ END_REASONS = {
     # 出路=owner 认领行 + need_decision 回调 + 触发快照（p02_hardblock），
     # blocked≠死——owner 修复产出重过 done gate 即认领清账。
     "gate_blocked",
+    # 2612111838 第一件：巡检推定完成——执行者一直没交卷，超时后巡检看到产出齐备
+    # 才推定 DONE（status 仍是 DONE，靠这个原因值区分「交卷完成」与「推定完成」）。
+    "patrol_inferred",
+    # 2612111838 第三件：FAILED 之后带凭据的 done 回调确实到达——单子改回 DONE
+    # （回到待验收），原因记 done_after_failure（done_late 标志照记）。
+    "done_after_failure",
+    # 2612111843 第三件：派单门禁硬拦——单子没派出去，如实记成失败并写明被哪几项拦。
+    # 改前这个值不在白名单里，写入被拒、台账停在待派、还留在在途清单。
+    "dispatch_gate_blocked",
 }
 # Task594: 终态默认映射（update_status 漏传 reason 时的兜底，对齐主流传参统计）
 _DEFAULT_END_REASONS = {
@@ -83,8 +92,14 @@ VALID_TRANSITIONS = {
     # 1401-d2: TIMEOUT→DONE 单向矫正——done 回调迟到时 status 修正为 DONE。
     # Task576 的 merge_late_result 保留 result 但 status 仍 TIMEOUT → 51% 误报
     # （消费方读 status 看到 TIMEOUT 以为失败，实际已完成）。仅此一个方向：
-    # DONE 不可回退；FAILED/CANCELLED 不矫正（语义明确，迟到 done 走 merge）。
+    # DONE 不可回退；CANCELLED 不矫正（语义明确，迟到 done 走 merge）。
     "TIMEOUT": {"DONE"},
+    # 2612111838 第三件: FAILED→DONE 单向矫正——判失败之后执行者的交卷确实到了
+    # （带合法凭据的 done 回调），单子改回 DONE 回到待验收，主控可以正常签收。
+    # 背景：步数上限误杀的 5 张单执行者后来都交了卷，台账却永远记着失败、签收不了。
+    # 和 TIMEOUT→DONE 同一个做法（原因强制 done_after_failure，照记 done_late）。
+    # 只放 FAILED：CANCELLED 是用户取消的，迟到 done 仍走 merge_late_result。
+    "FAILED": {"DONE"},
 }
 
 # P2-4: task_id 格式校验（防路径遍历）
@@ -208,6 +223,54 @@ def load_state(task_id: str) -> Optional[Dict[str, Any]]:
     return safe_read_json(task_path(task_id), default=None, log_warnings=False)
 
 
+def public_task_view(record: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """台账记录的对外视图（2612120000 / 2612120046）：剥凭据类字段 + 值级打码。
+
+    背景：GET /task/<id> 与 GET /task_state 不带凭据就能调（监控与别的 Agent
+    一直这么用，不能加凭据要求），改前响应里带 credential_id 的值——回调校验
+    认的正是这个值，本机任何进程读一下台账接口就能冒充执行者发回调。本函数是
+    这两条接口（以及 MCP 工具 check_task_status 的数据源 dispatchd.check_status）
+    统一的外出关口。
+
+    剥除规则（递归到任意深度，dict/list 都过）：
+      - 键名是 credential_id：一律去掉（就算值是 None 也是凭据字段）；
+      - 键名含 credential 且值是字符串、含凭据号形态（cred_+16 位小写 hex，
+        形状以 credential.CRED_ID_RE 为准）：整条去掉——防以后有人往记录里
+        加别的凭据类字段；
+      - 名字带 credential 但值不是凭据号形态的键（说明文字之类）保留，不过度删除。
+    值级打码（2612120046 补）：剩下每一个字符串值，里面凭据号形态的子串换成
+    打码引用（前 8 位加省略号，复用 credential.mask_credential_ref——回调落账
+    打码用的就是它，不另造写法）。盖的是 result.summary / error / warnings[] /
+    checkpoint.pane_tail 这些落账时不过打码的自由文本，连同 callbacks[] 里
+    11-23 之前老记录的明文一起盖住；没命中形态的文字一个字不动。
+    构造新字典/新列表返回，不改传入的记录——进程内 load_state / list_active /
+    list_recent 返回的仍是全量台账，巡检、回调处理、门禁插件都不受影响。
+    """
+    # 局部导入（同 _mask_callback_credentials 的款）：形态与打码写法单源
+    from nexusos_xdr.credential import CRED_ID_RE, mask_credential_ref
+
+    def _strip(obj):
+        if isinstance(obj, dict):
+            out = {}
+            for k, v in obj.items():
+                ks = str(k).lower()
+                if ks == "credential_id":
+                    continue
+                if "credential" in ks and isinstance(v, str) and CRED_ID_RE.search(v):
+                    continue
+                out[k] = _strip(v)
+            return out
+        if isinstance(obj, list):
+            return [_strip(v) for v in obj]
+        if isinstance(obj, str):
+            return mask_credential_ref(obj)
+        return obj
+
+    if record is None:
+        return None
+    return _strip(record)
+
+
 def record_poll(task_id: str) -> None:
     # Task 2611230853 件三：patrol 每轮都会走到这里 → 顺路做被拦欠账的日汇总（轻量、内部节流）
     try:
@@ -254,13 +317,26 @@ def get_loop_counters(task_id: str) -> Dict[str, Any]:
     Returns:
         {"step_count": int, "cost_so_far": float, "step_count_source": str}
         step_count_source ∈ {"state"(顶层) / "meta"(老 fallback) / "default"}
+
+    2612111838 第五件：巡检现在把步数写到顶层（set_loop_counters，meta 留镜像）。
+    改前巡检只写 meta，所以顶层是 0 而 meta 里有数的单（上周 204 张里 120 张）
+    是老路径留下的——这种单按「meta 老 fallback」读，读出来才如实。
     """
     state = load_state(task_id)
     if not state:
         return {"step_count": 0, "cost_so_far": 0.0, "step_count_source": "default"}
     if "step_count" in state:
+        _top_steps = int(state.get("step_count") or 0)
+        _meta_early = state.get("meta") or {}
+        if _top_steps == 0 and isinstance(_meta_early, dict) and int(_meta_early.get("step_count") or 0) > 0:
+            # 顶层有字段但一直是 0、meta 里有数：改前巡检只写 meta 留下的老单
+            return {
+                "step_count": int(_meta_early.get("step_count") or 0),
+                "cost_so_far": float(_meta_early.get("cost_so_far") or 0.0),
+                "step_count_source": "meta",
+            }
         return {
-            "step_count": int(state.get("step_count") or 0),
+            "step_count": _top_steps,
             "cost_so_far": float(state.get("cost_so_far") or 0.0),
             "step_count_source": "state",
         }
@@ -271,6 +347,179 @@ def get_loop_counters(task_id: str) -> Dict[str, Any]:
         "cost_so_far": float(meta.get("cost_so_far") or 0.0),
         "step_count_source": "meta" if "step_count" in meta else "default",
     }
+
+
+def _merge_counters(state: Dict[str, Any], step_count: Any, cost_so_far: Any,
+                    origin: str, applied: Optional[Dict[str, bool]] = None) -> Dict[str, bool]:
+    """步数与费用只增不减地并进台账（调用方持锁）：新值比台账里的大才写。
+
+    写三处：顶层 step_count / cost_so_far（台账对外显示的字段）、meta 里的镜像、
+    以及来源标记（meta.steps_origin / cost_origin：谁报的这个数——只有执行者自报的才新增，
+    巡检的数被采纳时不新增、但已有的标记如实翻成 patrol）。返回哪一项真的被采纳。
+    """
+    done = {"steps": False, "cost": False}
+    meta = dict(state.get("meta") or {})
+    _new_steps = int(step_count or 0)
+    if _new_steps > int(state.get("step_count") or 0):
+        state["step_count"] = _new_steps
+        meta["step_count"] = _new_steps
+        # 来源标记：执行者自报的写明「执行者自报」；巡检的数被采纳时不新增标记
+        # （免得每张单的 meta 都多出两栏），但已有的标记要如实翻成巡检——数已经是巡检的了
+        if origin or "steps_origin" in meta:
+            meta["steps_origin"] = origin or "patrol"
+        done["steps"] = True
+    _new_cost = round(float(cost_so_far or 0.0), 4)
+    if _new_cost > float(state.get("cost_so_far") or 0.0):
+        state["cost_so_far"] = _new_cost
+        meta["cost_so_far"] = _new_cost
+        if origin or "cost_origin" in meta:
+            meta["cost_origin"] = origin or "patrol"
+        done["cost"] = True
+    # 镜像不落后于顶层（老单可能只有顶层或只有 meta 有数）
+    if int(meta.get("step_count") or 0) < int(state.get("step_count") or 0):
+        meta["step_count"] = state["step_count"]
+    if float(meta.get("cost_so_far") or 0.0) < float(state.get("cost_so_far") or 0.0):
+        meta["cost_so_far"] = state["cost_so_far"]
+    state["meta"] = meta
+    if applied is not None:
+        applied.update(done)
+    return done
+
+
+def set_loop_counters(task_id: str, step_count: Any, cost_so_far: Any) -> None:
+    """巡检计的步数与费用如实写进台账（锁内一次写齐；2612111838 第五件）。
+
+    写两处：顶层 step_count / cost_so_far（台账对外显示的字段，改前一直是初始的 0），
+    以及 meta 里的镜像（改前巡检写的就是 meta，老读者与既有用例还认这一份）。
+    2612111843 起只增不减：执行者在完成回调里自报的数可能比巡检数的大（巡检只能
+    从终端文本里数），巡检后一轮不能把它冲小。
+    """
+    with _state_lock(task_id):
+        state = load_state(task_id)
+        if state is None:
+            return
+        _merge_counters(state, step_count, cost_so_far, origin=None)
+        save_state(state)
+
+
+# === 2612111843 第四件：执行者在完成回调里自报的费用与步数 ===
+# 范围上限取得很宽：真实任务离它很远，挡的是明显打错的数（比如把「分」当「美元」报进来）。
+REPORTED_COST_MAX_USD = 1000.0
+REPORTED_STEPS_MAX = 100000
+
+
+def parse_reported_usage(body: Dict[str, Any]) -> tuple:
+    """读完成回调里可选的两个字段：steps（整数）与 cost_usd（美元，小数）。
+
+    返回 ({steps, cost_usd}——没带的是 None, 错误说明或 None)。
+    类型或范围不对就报错，不悄悄丢掉；布尔值不当数字收（True 不是 1 步）。
+    """
+    out: Dict[str, Any] = {"steps": None, "cost_usd": None}
+    if "steps" in body:
+        v = body["steps"]
+        if isinstance(v, bool) or not isinstance(v, int) or not (0 <= v <= REPORTED_STEPS_MAX):
+            return None, f"steps 要是 0 到 {REPORTED_STEPS_MAX} 的整数，收到 {v!r}"
+        out["steps"] = v
+    if "cost_usd" in body:
+        v = body["cost_usd"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not (0 <= v <= REPORTED_COST_MAX_USD):
+            return None, f"cost_usd 要是 0 到 {REPORTED_COST_MAX_USD} 之间的数（美元），收到 {v!r}"
+        out["cost_usd"] = round(float(v), 6)
+    return out, None
+
+
+def merge_reported_usage(task_id: str, steps: Optional[int] = None,
+                         cost_usd: Optional[float] = None, origin: str = "executor_reported") -> Dict[str, bool]:
+    """把执行者自报的步数与费用并进台账：只增不减，来源标记写明是执行者自报。
+
+    顶层与 meta 一次写齐；自报的那一次（报了多少、哪项被采纳、什么时候）记在
+    meta.usage_reported 里，台账上看得出这个数的来历。
+    """
+    with _state_lock(task_id):
+        state = load_state(task_id)
+        if state is None:
+            raise ValueError(f"任务 {task_id} 状态文件不存在")
+        applied: Dict[str, bool] = {}
+        _merge_counters(state, steps, cost_usd, origin=origin, applied=applied)
+        meta = state["meta"]
+        meta["usage_reported"] = {
+            "steps": steps, "cost_usd": cost_usd, "at": now_iso(),
+            "origin": origin, "applied": applied,
+        }
+        save_state(state)
+        return applied
+
+
+# === 2612111843 第四件：后台交卷门禁的结论 ===
+
+def record_gate_result(task_id: str, gate_result: Optional[Dict[str, Any]], error: Optional[str] = None) -> None:
+    """把后台交卷门禁的结论记进台账 meta.gate_result。
+
+    门禁跑完才有这一条：通过没有（门禁自己出错时是 None）、被硬拦没有、哪几项没过、
+    何时写的。回调客户端轮询它来定结论——门禁还在跑时字段不存在，不会被当成通过。
+    """
+    fails = (gate_result or {}).get("failures") or []
+    with _state_lock(task_id):
+        state = load_state(task_id)
+        if state is None:
+            return
+        rec = {
+            "scenario": "done",
+            "at": now_iso(),
+            "passed": None if (error or gate_result is None) else bool(gate_result.get("passed")),
+            "error": error,
+            "rejects": sorted({str(f.get("id")) for f in fails
+                               if f.get("status") == "fail" and f.get("severity") == "REJECT"}),
+            "warns": sorted({str(f.get("id")) for f in fails
+                             if f.get("status") == "fail" and f.get("severity") != "REJECT"}),
+            "hardblocked": state.get("end_reason") == "gate_blocked",
+        }
+        state.setdefault("meta", {})["gate_result"] = rec
+        save_state(state)
+
+
+def merge_task_meta(task_id: str, key: str, value: Any) -> None:
+    """把 value 并进台账 meta 的一个键（锁内读改写）。两边都是字典就逐键合并，否则整体替换。"""
+    with _state_lock(task_id):
+        state = load_state(task_id)
+        if state is None:
+            return
+        meta = dict(state.get("meta") or {})
+        old = meta.get(key)
+        if isinstance(old, dict) and isinstance(value, dict):
+            meta[key] = {**old, **value}
+        else:
+            meta[key] = value
+        state["meta"] = meta
+        save_state(state)
+
+
+# === 2612111843 第一件：「进入终态」钩子登记表 ===
+# 照门禁引擎 register_on_pass 的样子做的一个小登记表。状态写入的必经之处是 update_status，
+# 它在写完之后、锁的外面逐个调用登记的钩子——终态不管是从巡检、回调还是派单硬拦写进来的，
+# 都从这里过，不用在每个调用点各加一次。
+_TERMINAL_HOOKS: Dict[str, Callable] = {}
+
+
+def register_terminal_hook(name: str, callback) -> None:
+    """登记「进入终态」钩子（总线启动时调）。callback(state, prev_status) -> None。"""
+    _TERMINAL_HOOKS[name] = callback
+
+
+def clear_terminal_hooks() -> None:
+    """清空钩子登记表（测试隔离用）。"""
+    _TERMINAL_HOOKS.clear()
+
+
+def _fire_terminal_hooks(task_id: str, state: Dict[str, Any], prev_status: str) -> None:
+    """状态进终态之后（锁外）逐个调用钩子。任何异常只告警——状态已经写完落盘，
+    钩子出什么问题都不能影响它；钩子没登记时什么都不做，行为与以前完全一样。"""
+    for _name, _hook in list(_TERMINAL_HOOKS.items()):
+        try:
+            _hook(dict(state), prev_status)
+        except Exception as _he:  # noqa: BLE001 — 钩子失败不能反噬状态写入
+            logger.warning("[task_state] 终态钩子 %s 失败（状态已写入，不受影响）: %s",
+                           _name, _he)
 
 
 def migrate_legacy_state_files(dry_run: bool = False) -> Dict[str, int]:
@@ -330,7 +579,7 @@ def update_status(
     Returns:
         更新后的 state
     Raises:
-        ValueError: 状态文件不存在 / 非法状态迁移 / 非法 end_reason
+        ValueError: 状态文件不存在 / 非法状态迁移 / 非法 end_reason（例外：CANCELLED→CANCELLED 幂等 no-op，不抛）
     """
     # task 275 P0-2: 持锁做 RMW，防 dispatchd 主线程 / patrol / cancel 三方竞争
     with _state_lock(task_id):
@@ -339,10 +588,21 @@ def update_status(
             raise ValueError(f"任务 {task_id} 状态文件不存在")
 
         old = state["status"]
+        # 任务 2612300100：CANCELLED→CANCELLED 幂等——两次取消（双击 / 并发）撞上已写的 CANCELLED 时
+        # no-op 返回，不再抛（原来经 cancel 裸穿成 500）。只放 CANCELLED 这一个终态：DONE/FAILED/TIMEOUT 的
+        # 同值写入照旧抛——handler/patrol/dispatch 三处靠这个 ValueError 识别「回调已先到」，走迟到合并或
+        # 跳过通知（任务 2612300100 不要做：三处容忍语义不动）。
+        if old == "CANCELLED" and new_status == "CANCELLED":
+            return state
 
         # 终态不可迁移——1401-d2 唯一例外：TIMEOUT→DONE 单向矫正
-        # （迟到 done 到达时 status 修正为 DONE，51% 误报根治）
-        if old in TERMINAL_STATES and not (old == "TIMEOUT" and new_status == "DONE"):
+        # （迟到 done 到达时 status 修正为 DONE，51% 误报根治）；
+        # 2612111838 第三件：再加一个同方向的例外 FAILED→DONE（判失败后交卷确实到达）。
+        # 这两类改回 DONE 只认 update_status 的调用方（回调入口）自己把关凭据：
+        # 迁移表只管「状态机允许」，谁触发改回 DONE 由 handler 决定。
+        _is_reopen = (old == "TIMEOUT" and new_status == "DONE") or \
+                     (old == "FAILED" and new_status == "DONE")
+        if old in TERMINAL_STATES and not _is_reopen:
             raise ValueError(f"任务 {task_id} 已是终态 {old}，不能迁移到 {new_status}")
 
         # 校验迁移合法性
@@ -356,6 +616,14 @@ def update_status(
         # （覆盖调用方传的 "completed"——可观测性：消费方能区分正常完成 vs 迟到矫正）
         if old == "TIMEOUT" and new_status == "DONE":
             end_reason = "done_after_timeout"
+        # 2612111838 第三件: FAILED→DONE 矫正时强制 end_reason=done_after_failure，
+        # 并照记 done_late（原终态记在 done_late_from_status）——消费方能看出
+        # 「这张单先被判过失败、后来交卷到达才改回 DONE」。
+        if old == "FAILED" and new_status == "DONE":
+            end_reason = "done_after_failure"
+            state["done_late"] = True
+            state["done_late_ts"] = now_iso()
+            state["done_late_from_status"] = "FAILED"
 
         # Task594: 终态默认映射兜底（漏宝#34）——调用方漏传 reason 不再存 None。
         # 值对齐 15 调用方主流传参（grep 统计见 Task594 report）：DONE→completed /
@@ -396,7 +664,15 @@ def update_status(
             state["error"] = error
 
         save_state(state)
-        return state
+        _snap, _prev = dict(state), old
+
+    # 2612111843 第一件：进终态后在锁外触发钩子（给主控的推送等）。「进终态」= 新状态
+    # 是终态且与原状态不同：第一次进任一终态算；判失败或超时之后因交卷迁回 DONE 又是
+    # 一次；重复交卷、迟到合并不改状态，不算。必须在锁外——钩子会回头写台账，
+    # 在锁内调会和自己抢同一把锁。钩子里的异常在触发处吞成告警。
+    if new_status in TERMINAL_STATES and _prev != new_status:
+        _fire_terminal_hooks(task_id, _snap, _prev)
+    return state
 
 
 def merge_late_result(
@@ -686,6 +962,41 @@ def list_unacked(hours: float = 24.0) -> List[Dict[str, Any]]:
             out.append(state)
     out.sort(key=lambda s: str(s.get("finished") or ""), reverse=True)
     return out
+
+
+def ack_hold(state: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """2612111838 第四件：这张单现在能不能签收——被门禁硬拦且没清账的，返回拦签的理由。
+
+    「被拦且没清账」只看一个事实：结束原因还是 gate_blocked（清账回路 clear_gate_block
+    走通后会把它改回 completed，那时自然放行）。返回的字典直接并进签收接口的响应：
+    被哪几项拦了、什么时候拦的、怎样清账。没被拦返回 None。
+    """
+    if not state or state.get("end_reason") != "gate_blocked":
+        return None
+    gb = state.get("gate_block") or {}
+    return {
+        "reason": "gate_blocked",
+        "blocked_at": gb.get("blocked_at"),
+        "rejects": [
+            {"id": r.get("id"), "detail": str(r.get("detail") or "")[:200]}
+            for r in (gb.get("rejects") or [])
+        ],
+        "how_to_clear": (
+            "按任务目录 output/gate-block-snapshot.json 里的 rejects 修好产出，"
+            "用统一回调命令重发 done（带派单凭据）；后台门禁通过即清账"
+            "（结束原因回到 completed），再来签收"
+        ),
+    }
+
+
+def list_unacked_gate_blocked(hours: float = 24.0) -> List[Dict[str, Any]]:
+    """2612111838 第四件：未签收完成单里「被硬拦、还没清账」的那几张。
+
+    成员是 list_unacked 的子集——被拦的单仍留在未签收清单里（派单门禁 D9 只消费
+    那份清单，整体拿掉会改变 D9 的语义）；这里只是单独挑出来，让主控一眼看到
+    哪几张现在签不了、要先清账。
+    """
+    return [s for s in list_unacked(hours=hours) if ack_hold(s) is not None]
 
 
 def is_terminal(task_id: str) -> bool:

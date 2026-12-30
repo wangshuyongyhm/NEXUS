@@ -353,6 +353,62 @@ def _fallback_claim(task_id: str, codes: str, snap: str, pool_err: Exception) ->
         logger.error("[P0-2] %s B5 兜底台账也失败（快照=%s）: %s", task_id, snap, fb_err)
 
 
+def build_blocked_notice(task_id: str, codes: str, snapshot_path: str) -> str:
+    """拼给执行者看的硬拦提示（只拼字符串，不读写，测试直接调）。
+
+    三件事说全：被哪几项拦了、产出快照在哪、怎样清账。
+    """
+    return (
+        f"<system-reminder>任务 {task_id} 的交卷被门禁硬拦（gate_blocked），没过的项：{codes}。"
+        f"这不是交卷成功——主控清账前不能签收。产出快照：{snapshot_path}。"
+        f"清账办法：按快照里的 rejects 修好产出，再用统一回调命令重发 done"
+        f"（bash 05-System/自动化脚本/nexus-callback.sh <任务号> <任务书副本> done …，带派单凭据），"
+        f"后台门禁通过即清账。</system-reminder>"
+    )
+
+
+def notify_executor_blocked(
+    task_id: str,
+    agent_name: str,
+    codes: str,
+    reject_items: List[Dict[str, Any]],
+    snapshot_path: str,
+) -> Dict[str, Any]:
+    """2612111838 第四件：硬拦落账后让执行者知道——终端注入一条提示 + 一条 alert 事件。
+
+    终端注入照巡检注入步数提醒的做法：找到执行者的 agent 控制对象，往它的输入框
+    发一段文字（不带回车）。执行者不在登记表里、或会话已经不在，就不注入
+    （返回里如实记 injected=False），alert 事件照发。
+    两件事都是观测/告知件：任何失败只告警，不影响硬拦主链（state 已落账）。
+    """
+    out: Dict[str, Any] = {"injected": False, "tmux_session": None, "alert_posted": False}
+    notice = build_blocked_notice(task_id, codes, snapshot_path)
+    try:
+        from nexusos_xdr.agents import get_agent
+
+        ag = get_agent(agent_name) if agent_name else None
+        if ag is not None and ag.has_session():
+            out["tmux_session"] = getattr(ag, "tmux_session", None)
+            out["injected"] = bool(ag.send_keys([notice]))
+    except Exception as inj_err:  # noqa: BLE001 — 告知件失败不吞：warning 可见
+        logger.warning("[P0-2] %s 硬拦提示注入执行者终端失败（不阻断）: %s", task_id, inj_err)
+    detail = (
+        f"[gate_blocked] {task_id} 交卷被硬拦 {codes}；快照 {snapshot_path}；"
+        f"执行者 {agent_name or '?'} 终端提示{'已注入' if out['injected'] else '未能注入'}；"
+        f"清账前不能签收"
+    )
+    try:
+        from nexusos_xdr import session_state as _ss_1838
+
+        _ss_1838.append_event(agent="xdr", event_type="alert", detail=detail, target=f"task:{task_id}")
+        out["alert_posted"] = True
+    except Exception as ev_err:  # noqa: BLE001 — 观测件 fail-open
+        logger.warning("[P0-2] %s 硬拦 alert 事件落流失败(不阻断): %s", task_id, ev_err)
+    logger.warning("[P0-2] %s 已通知执行者被硬拦（终端提示 injected=%s，alert=%s）",
+                   task_id, out["injected"], out["alert_posted"])
+    return out
+
+
 def hardblock_rejects(
     task_id: str,
     task_path: str,
@@ -362,7 +418,7 @@ def hardblock_rejects(
     source: str = "",
     done_event: Optional[threading.Event] = None,
 ) -> Optional[Dict[str, Any]]:
-    """硬拦编排（bg-gate 线程调用）：快照 → end_reason 翻转 → 认领行 → 事件/回调/通知。
+    """硬拦编排（bg-gate 线程调用）：快照 → end_reason 翻转 → 认领行 → 事件 → 通知执行者。
 
     时序竞态防御：callback 主流程在线程 start 之后才 update_status(DONE)
     （handler Task412 通电前置），bg 线程可能先于 DONE 到达——主控侧传
@@ -420,6 +476,11 @@ def hardblock_rejects(
         _fallback_claim(task_id, codes, snap, pool_err)
     emit_state_transition_event(
         task_id, f"gate_blocked: REJECT={codes} 快照={Path(snap).name} 待 owner 认领")
+    # 2612111838 第四件：让执行者自己知道被拦了。回调接口是先回「成功」再由本线程落账的
+    # （门禁改同步会占满线程池，Task492），执行者只看得到 ok=true——所以落账成功后
+    # 往它终端注入一条看得见的提示，再发一条 alert 事件。
+    notify_executor_blocked(task_id, agent_name=source or str((state or {}).get("callee") or ""),
+                            codes=codes, reject_items=reject_items, snapshot_path=snap)
     # Task 2611230853 件三：不再把每一次硬拦自动转成一条「请决策」（14 天 61 次里 54 次是这么来的）。
     # 完成回调本身照常送达派单方（callback 通道不变），派单方从回调就能看到被拦。
     # 显形改走三处：/task_state 的 blocked_* 汇总字段、gate_debt_tick 的 48h 日汇总告警、

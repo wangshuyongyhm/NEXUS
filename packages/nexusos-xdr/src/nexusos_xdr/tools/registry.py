@@ -25,8 +25,10 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import threading
 import urllib.request
+from pathlib import Path
 from typing import Optional
 
 from nexusos_common import subpath  # 1960：锚点单源（design §2.1 行9b）
@@ -403,6 +405,8 @@ def cancel_task(task_id: str) -> dict:
         return dispatchd.cancel_task(task_id)
     except dispatchd.DispatchError as e:
         return {"error": e.message, "status_code": e.status_code}
+    except ValueError as e:   # 任务 2612300100：状态机拒绝（撞终态）兜底成 409，不裸穿
+        return {"error": str(e), "status_code": 409}
 
 
 # ============================================================================
@@ -642,6 +646,11 @@ def check_last_mile(agent: str = "") -> dict:
 # 与 HTTP /session/* 端点共用 session_state 底层，身份校验统一
 # ============================================================================
 
+def _resolve_vault_root() -> Path:
+    env_vr = os.environ.get("NEXUS_VAULT_ROOT", "").strip()
+    return Path(env_vr) if env_vr else VAULT_ROOT
+
+
 def _issue_search_cred(agent: str, role: str) -> Optional[str]:
     """签发 search_cred（fail-open）。Task472。
 
@@ -650,6 +659,8 @@ def _issue_search_cred(agent: str, role: str) -> Optional[str]:
 
     Task537 修复1: 签发后写入 05-System/Agent/{agent}/search_cred.txt，
     让 mem_first_guard.py:54 读到新鲜 cred（原 .txt 是手工死件，过期后 search 403）。
+    任务 2612121018: 改为动态读取 NEXUS_VAULT_ROOT 并用同目录临时文件原子替换（全程 0600），
+    避免并发读到半截或瞬间 0644 窗口；异常记 warning（不输出凭据值）。
     """
     try:
         from nexusos_xdr.credential import issue_credential
@@ -658,16 +669,34 @@ def _issue_search_cred(agent: str, role: str) -> Optional[str]:
             bearer=agent,
             prerequisites={"role": role},
         )
-        # Task537 修复1: 刷新 .txt 文件（每次 register 覆盖旧值）
+        # Task537 修复1: 刷新 .txt 文件（每次 register/续签原子覆盖旧值）
         if cred_id:
-            _cred_file = VAULT_ROOT / "05-System" / "Agent" / agent / "search_cred.txt"
+            _cred_file = _resolve_vault_root() / "05-System" / "Agent" / agent / "search_cred.txt"
             _cred_file.parent.mkdir(parents=True, exist_ok=True)
-            _cred_file.write_text(cred_id, encoding="utf-8")
-            # 2611230963 戊：静态凭据文件收紧到 0600（红队四轮 R4-5：原来是 0644 全机可读）
-            os.chmod(_cred_file, 0o600)
+            _fd, _tmp = tempfile.mkstemp(dir=str(_cred_file.parent), prefix=".tmp-sc-", suffix=".txt")
+            try:
+                # 2611230963 戊 + 2612121018：静态凭据文件全程 0600 + 原子替换
+                os.chmod(_tmp, 0o600)
+                with os.fdopen(_fd, "w", encoding="utf-8") as _f:
+                    _f.write(cred_id)
+                    _f.flush()
+                    os.fsync(_f.fileno())
+                os.replace(_tmp, str(_cred_file))
+                os.chmod(_cred_file, 0o600)
+            except Exception:
+                try:
+                    os.unlink(_tmp)
+                except OSError as _ue:
+                    logger.debug(f"[Task472] 清理临时静态凭据文件失败: {_ue}")
+                raise
         return cred_id
     except Exception as _e:
-        logger.debug(f"[Task472] search_cred 签发失败（fail-open）: {_e}")
+        try:
+            from nexusos_xdr.credential import mask_credential_ref as _mask_ref
+            _err_msg = _mask_ref(f"{type(_e).__name__}: {_e}")
+        except Exception:  # silent: 打码辅助不可用时只输出异常类型名，避免泄露原文
+            _err_msg = type(_e).__name__
+        logger.warning(f"[Task472] search_cred 签发失败（fail-open，agent={agent}）: {_err_msg}")
         return None
 
 def presence_register(
@@ -708,10 +737,13 @@ def presence_register(
         except Exception as _ie:
             logger.debug(f"[exp_injector] MCP init 注入失败（不阻塞）: {_ie}")
         _search_cred = _issue_search_cred(agent, role)
+        # 任务 2612251444 第一层：MCP 注册响应的检索凭据同样只回尾 4 位掩码（与 HTTP 入口对齐）——全值不进任何响应；
+        # 静态检索凭据文件照常由 _issue_search_cred 写，封装检索命令从那里读
+        from nexusos_xdr.credential import mask_credential_tail as _mask_tail
         return {
             "ok": True, "agent": agent, "active": list(sessions.keys()),
             "init_context": init_context,
-            **({"search_credential_id": _search_cred} if _search_cred else {}),
+            **({"search_credential_id": _mask_tail(_search_cred)} if _search_cred else {}),
         }
     except ValueError as e:
         return {"error": str(e)}
@@ -732,6 +764,8 @@ def presence_heartbeat(
     status: str = "working",
     current_task: str = "",
     context_pct: int = 0,
+    session_id: str = "",
+    role: str = "",
 ) -> dict:
     """心跳更新（每 60s 调用，保持在线状态）。
 
@@ -740,11 +774,22 @@ def presence_heartbeat(
         status: 当前状态（working/idle/blocking）
         current_task: 当前在干什么
         context_pct: 上下文占用百分比（Task532 P-m3: 对齐 HTTP 端点）
+        session_id: 会话标识（任务 2612230025：透传——原 MCP 心跳不带它，记录被清理后重建出空
+                     session_id 的 executor，注销时的 session_id 自证就对不上；对齐 HTTP 心跳的透传）
+        role: 角色（任务 2612230025：透传——仅用于记录不存在时的重建，同 HTTP 心跳口径）
     Returns:
         {"ok": true, "heartbeat_at": "..."}
     """
     try:
-        session_state.heartbeat_agent(agent, status=status, current_task=current_task, context_pct=context_pct)
+        sessions = session_state.heartbeat_agent(agent, status=status, current_task=current_task,
+                                                 context_pct=context_pct,
+                                                 session_id=session_id, role=role)
+        try:
+            from nexusos_xdr.presence.routes import maybe_schedule_search_renewal
+            _role = str((sessions.get(agent) or {}).get("role") or "executor")
+            maybe_schedule_search_renewal(agent, _role, status=status, issue_fn=_issue_search_cred)
+        except Exception as _re:
+            logger.warning(f"[2612121018] MCP 心跳触发静态检索凭据续签调度失败（不影响心跳，agent={agent}）: {type(_re).__name__}: {_re}")
         return {"ok": True, "agent": agent, "heartbeat_at": session_state.now_iso()}
     except ValueError as e:
         return {"error": str(e)}

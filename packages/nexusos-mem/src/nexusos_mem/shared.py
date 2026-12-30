@@ -38,7 +38,7 @@ import sys  # Task 2611269956: 脱敏日志
 _REDACT_STDERR = sys.stderr   # add_knowledge 里有局部 import sys，函数内直接用 sys 会 UnboundLocalError
 from nexusos_mem.redact_credential import redact_credentials  # Task 2611269956: 凭据号入库前脱敏
 # from datetime import datetime, timezone  # Task 2611269956: 模块级未使用（函数内各自 import），注释保留
-from pathlib import Path
+from nexusos_common.anchors import task_context_file  # 2612120949：任务上下文文件的路径只从共享包取
 from typing import Dict, List, Optional, Any
 
 
@@ -54,6 +54,27 @@ if "connect_timeout" not in DEFAULT_DSN:
 
 # outcome 推断：search 命中≥此值且无反例 → inferred_apply（Task 462）
 INFER_MIN_HITS = 3
+
+# knowledge.confidence_source 列宽上限（2612130229：已从 varchar(16) 加宽至 varchar(64)）
+CONFIDENCE_SOURCE_MAX = 64
+
+
+def _normalize_confidence_source(verification_source: Optional[str]) -> str:
+    """把验证来源归一为写入 knowledge.confidence_source 的值。
+
+    空值落默认 'llm'；长度超过 CONFIDENCE_SOURCE_MAX(64) 时截到上限并向 stderr
+    打一行提醒，避免超长串在 PostgreSQL varchar(64) 处抛截断异常（全称仍存于 verified_by 标签）。
+    """
+    val = verification_source or "llm"
+    if len(val) > CONFIDENCE_SOURCE_MAX:
+        print(
+            f"[WARN][2612130229] confidence_source 长度 {len(val)} 超过列宽上限 "
+            f"{CONFIDENCE_SOURCE_MAX}，已截断为前 {CONFIDENCE_SOURCE_MAX} 字符: {val[:32]!r}...",
+            file=sys.stderr,
+            flush=True,
+        )
+        return val[:CONFIDENCE_SOURCE_MAX]
+    return val
 
 
 def apply_session_timeouts(conn):
@@ -86,8 +107,10 @@ def apply_session_timeouts(conn):
 #     + 0.3×被活跃 counterexample 引用 + 0.3×superseded_by 非空，clamp 1.0。
 #     存量回填已跑（Task655）；每日重算 cron ai.nexus.mem-debt-daily 已于 2026-11-11
 #     停用（债务视图冻结在最后一次重算值，需重算时手动跑 crucible_trigger.py）。可安全 SELECT。
-#   - confidence_source (varchar DEFAULT 'llm'): Task 257 已证伪（σ 是 artifact），
-#     仅 Task 255 一次性 backfill 写过，之后死字段。
+#   - confidence_source (varchar(64) DEFAULT 'llm'): Task 257 曾证伪旧版 σ 语义、
+#     Task 255 一次性 backfill 后曾闲置；任务 2612130128 起重新启用，用于如实记录
+#     写入时的 verification_source（空值落默认 'llm'）；任务 2612130229 将列宽由
+#     varchar(16) 加宽至 varchar(64)，写入侧不再按 16 截断（超 64 截到上限并打提醒）。
 # 详见：
 #   task/655-scoring-revive/output/report.md (三维救活)
 #   task/257-catd-prototype/output/report.md (confidence 证伪)
@@ -191,25 +214,73 @@ def _normalize_title(title: str, knowledge_type: str = "experience",
     return prefix + t
 
 
+# 2612130128：任务在不在途以总线的任务台账为准。终态四种照总线包的状态词表（PENDING、RUNNING 只能转成这四种）；
+# 台账里写的是别的、还没到终态的状态也算在途。本包不依赖总线包，词表在这里抄一份。
+_TASK_TERMINAL_STATUSES = ("DONE", "FAILED", "TIMEOUT", "CANCELLED")
+
+
+def _task_ledger_path(task_id: str) -> str:
+    """台账文件的位置：用例里用环境变量 NEXUS_MEM_TASK_LEDGER_DIR 换到临时目录；缺省跟总线放台账的同一个地方
+    （总线认的两个环境变量在这里也认，再落到家目录下的 .nexus/xdr/tasks）。"""
+    _env = os.environ.get
+    base = (_env("NEXUS_MEM_TASK_LEDGER_DIR", "").strip() or _env("NEXUS_XDR_TASK_DIR", "").strip()
+            or os.path.join(_env("NEXUS_HOME", "").strip() or os.path.expanduser("~/.nexus"), "xdr", "tasks"))
+    return os.path.join(base, "%s.json" % task_id)
+
+
+def _task_is_inflight(task_id: str) -> bool:
+    """这一单在台账里是不是在途（任务 2612130128，未决池 #2555 第二条）。
+
+    台账读得到就以台账为准：状态是终态（完成、失败、超时、取消）就不在途；台账里找不到这一单也不在途。
+    读台账出错（文件坏了、不是 JSON）按不在途处理并记一条带任务号的日志，不抛——关联不上只是少一条归因，
+    不该让检索失败。
+    """
+    if not task_id:
+        return False
+    try:
+        with open(_task_ledger_path(task_id), encoding="utf-8") as handle:
+            status = str(json.load(handle).get("status") or "").strip().upper()
+    except FileNotFoundError:
+        return False  # silent: 台账里没有这一单就是不在途，不是错误
+    except Exception as exc:  # 台账读不了按不在途处理——记日志，不让检索失败
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.warning("[2612130128] 读任务台账出错，按不在途处理（不关联）: task=%s err=%s", task_id, exc)
+        return False
+    return bool(status) and status not in _TASK_TERMINAL_STATUSES
+
+
+def annotate_allowed(agent_id: str, identity_explicit: bool) -> bool:
+    """这一次检索能不能按这个身份记套用（任务 2612130128，未决池 #2554）。
+
+    只有请求里显式带了的身份才能成为记套用的依据：从上下文文件推断出来的执行者名只用于日志与活动记账——
+    那一路没有验过凭据。匿名（或空身份）一律不记。
+    """
+    return bool(identity_explicit) and bool(agent_id) and agent_id != "anonymous"
+
+
 def _read_current_task_id(agent_id: str) -> Optional[str]:
     """Task 322 试运行修复：自动读取小弟当前 task_id（小弟无感关联）。
 
-    dispatch.sh 在发任务时把 task_id 写到 /tmp/nexus_current_task_<session>.txt。
+    总线派单时把 task_id 写进任务上下文文件（nexusos_xdr.task_context.write_task_context）。
     本函数读该文件，让 search 自动带 task_id（小弟不需要主动传）。
 
     Args:
         agent_id: Agent 标识（如 'agent-a'/'agent-b'），对应 dispatch 时的 session 名
 
     Returns:
-        task_id 字符串，或 None（文件不存在/读取失败）
+        task_id 字符串，或 None（文件不存在/读取失败/文件里的任务在台账里不是在途的）
     """
     if not agent_id:
         return None
     try:
-        ctx_file = Path("/tmp") / f"nexus_current_task_{agent_id}.txt"
+        ctx_file = task_context_file(agent_id)
         if ctx_file.exists():
             tid = ctx_file.read_text(encoding="utf-8").strip()
-            return tid if tid else None
+            # 2612130128（未决池 #2555 第二条）：文件里的任务要在台账里是在途的才关联——从前只看文件在不在，
+            # 任务早已结束（异步派单那条路的清理走不到）也会被关联上。不留时间窗：在途与否以台账为准，
+            # 窗口会把跑得久的在途单也丢掉。
+            return tid if tid and _task_is_inflight(tid) else None
     except Exception:
         pass
     return None
@@ -224,13 +295,23 @@ class SharedKnowledge:
     Args:
         agent_id: Agent 标识（如 "agent-a"/"agent-b"）
         dsn: PostgreSQL 连接字符串（默认从 NEXUS_PG_DSN 环境变量读取）
+        register_agent: 构造时要不要登记执行者（只能用关键字传，默认登记）。只读预演、
+            带只读保护的排查、人工看一眼数据的场合传 False——这些场合不该留下写入痕迹，
+            数据库开了只读保护时，登记这一次写还会让构造当场失败。
     """
 
-    def __init__(self, agent_id: str, dsn: str = None):
+    def __init__(self, agent_id: str, dsn: str = None, *, register_agent: bool = True):
+        """只保存身份与连接串，连接留到第一次用到时再建。
+
+        为什么登记要能关：登记是一次写库（见 _register_agent），而预演和只读排查承诺的是零写入；
+        数据库开了只读保护时，这一次写会让构造当场失败，后面的预演根本跑不到。
+        不传这个参数就是原来的行为——构造即登记。
+        """
         self.agent_id = agent_id
         self.dsn = dsn or DEFAULT_DSN
         self._conn = None
-        self._register_agent()
+        if register_agent:
+            self._register_agent()
 
     def _get_conn(self):
         """写路径连接：懒加载 + 僵尸重连 + 强制 autocommit=False（显式事务）。
@@ -291,7 +372,11 @@ class SharedKnowledge:
         return conn
 
     def _register_agent(self):
-        """注册/更新 agent 信息。"""
+        """登记执行者：agents 表里没有这个 agent_id 就插一行，有就只把最近在线时间刷成现在。
+
+        一条语句完成，按主键 agent_id 判冲突——同一个 agent 反复构造不会累积行，只刷新 last_seen。
+        这是构造函数里唯一的写入；失败时回滚，并把异常原样抛给调用方。
+        """
         conn = self._get_conn()
         cur = conn.cursor()
         try:
@@ -357,7 +442,7 @@ class SharedKnowledge:
             source 字段: "vec+fts" | "vec" | "fts" | "pg_fts"
         """
         from nexusos_mem.search import (
-            fts_fallback_search, pgvector_search, has_pgvector_embeddings,
+            calibration_weight_of, fts_fallback_search, pgvector_search, has_pgvector_embeddings,
             pg_statement_budget, _SEARCH_PG_TIMEOUT_SEC,
         )
         conn = self._get_read_conn()  # Task 379: search 只读走 autocommit(search.py 的 has_pgvector_embeddings/pgvector_search 接收此 conn,根治在此调用方)
@@ -434,58 +519,37 @@ class SharedKnowledge:
         # task 263: 集成认知诚实体系 Layer 0+2
         # 附 source_coord（SQL 已 SELECT context_coord，无 N+1）+ counterexample_count
         self._enrich_results(results)
-        # Task406 Layer2: 批量叠加 calibration_weight（乘法, 与现有 boost 正交）
-        try:
-            if results:
-                _ids = [r["id"] for r in results if r.get("id")]
-                if _ids:
-                    _conn = self._get_read_conn()
-                    _cur = _conn.cursor()
-                    _cur.execute(
-                        "SELECT id, calibration_weight FROM knowledge WHERE id = ANY(%s)",
-                        (_ids,),
-                    )
-                    _weights = {row[0]: float(row[1] or 1.0) for row in _cur.fetchall()}
-                    _cur.close()
-                    for row in results:
-                        _w = _weights.get(row.get("id"), 1.0)
-                        if _w != 1.0 and "final_score" in row:
-                            # 1401-d5a：乘后夹回 [0,1]——原乘法在融合夹紧之后无上限，
-                            # E2E 实测垃圾查询透出 1.5056 越界分，破坏 0.30 低置信
-                            # 阈值的量纲语义。夹紧保序（单调），校准信号不丢排序力。
-                            row["final_score"] = round(min(1.0, row["final_score"] * _w), 4)
-                        # 对所有 row 暴露 calibration_weight（Task521 confidence_label 依赖）
-                        row["calibration_weight"] = _w
-                        # Task521: confidence_label（基于 calibration_weight + outcome 推导）
-                        _outcome = row.get("outcome")
-                        # R5(2026-08-14): 1.5→1.15 弱模式可测阈值。Wave2 配对池3→110后
-                        # layer2 能真实校准，但 calibration_weight 单次偏差±0.3，弱模式下
-                        # 到 1.5 需多次纯成功。1.15 让 high 在数据积累初期可触发；待真实
-                        # outcome 积累充分（calibration_weight 普遍>1.3）可回归 1.5
-                        if _w < 0.5:
-                            row["needs_review"] = True   # 2611230871: 低权重提示，调用方可见
-                        if _w >= 1.15:
-                            row["confidence_label"] = "high"           # 多次验证有效（校准被放大）
-                        elif _outcome == "failed":
-                            row["confidence_label"] = "contradicted"   # 有反例/被证伪（代码值 failed 对应设计文档 contradicted）
-                        elif _outcome in ("success", "partial"):
-                            # Task536 修复2a: 只认合法回填值（原含 apply/cond_apply 脏值
-                            # 标 normal——历史 crucible 枚量已清洗，残留脏值落 unverified）
-                            row["confidence_label"] = "normal"         # 有 apply 结果但未大幅校准
-                        elif _outcome == "inferred_apply":
-                            row["confidence_label"] = "inferred"       # Task516 推断的（非人工确认）
-                        elif _outcome == "pending":
-                            row["confidence_label"] = "pending"        # 等待结果回填
-                        elif _outcome == "uncertain":
-                            row["confidence_label"] = "uncertain"      # 推断不确定
-                        else:
-                            row["confidence_label"] = "unverified"     # outcome NULL，从未被 apply
-                    # 1401-d5a：校准乘法后重排序——乘法可能改变相对大小（如 0.8×1.5
-                    # 反超 0.9），验收契约「返回顺序=score 降序」要求乘后对齐。
-                    # 稳定排序：无校准变动时是 no-op（原序列本已降序）。
-                    results.sort(key=lambda x: float(x.get("final_score", 0.0) or 0.0), reverse=True)
-        except Exception:
-            pass  # calibration_weight 查询失败不影响 search（防御性）
+        # 2612041626：校准权重已在召回与打分层、任何截断之前用过（search.apply_calibration）。
+        # 这里只读行上的两个字段打置信标签：不查库、不改分、不重排。
+        for row in results:
+            _w = calibration_weight_of(row)
+            row["calibration_weight"] = _w
+            if "pre_calibration_score" not in row:
+                row["pre_calibration_score"] = float(row.get("final_score", 0.0) or 0.0)
+            # Task521: confidence_label（基于 calibration_weight + outcome 推导）
+            _outcome = row.get("outcome")
+            # R5(2026-08-14): 1.5→1.15 弱模式可测阈值。Wave2 配对池3→110后
+            # layer2 能真实校准，但 calibration_weight 单次偏差±0.3，弱模式下
+            # 到 1.5 需多次纯成功。1.15 让 high 在数据积累初期可触发；待真实
+            # outcome 积累充分（calibration_weight 普遍>1.3）可回归 1.5
+            if _w < 0.5:
+                row["needs_review"] = True   # 2611230871: 低权重提示，调用方可见
+            if _w >= 1.15:
+                row["confidence_label"] = "high"           # 多次验证有效（校准被放大）
+            elif _outcome == "failed":
+                row["confidence_label"] = "contradicted"   # 有反例/被证伪（代码值 failed 对应设计文档 contradicted）
+            elif _outcome in ("success", "partial"):
+                # Task536 修复2a: 只认合法回填值（原含 apply/cond_apply 脏值
+                # 标 normal——历史 crucible 枚量已清洗，残留脏值落 unverified）
+                row["confidence_label"] = "normal"         # 有 apply 结果但未大幅校准
+            elif _outcome == "inferred_apply":
+                row["confidence_label"] = "inferred"       # Task516 推断的（非人工确认）
+            elif _outcome == "pending":
+                row["confidence_label"] = "pending"        # 等待结果回填
+            elif _outcome == "uncertain":
+                row["confidence_label"] = "uncertain"      # 推断不确定
+            else:
+                row["confidence_label"] = "unverified"     # outcome NULL，从未被 apply
         # 1401-d5a T1 置信门槛：final_score < 阈值的结果显式标 low_confidence=True，
         # 调用方可自筛（roadmap #11 快版）。语义边界（D5 设计稿 R3）：分数量纲不可
         # 跨查询族比较（vec∈[0,1] fts 无量纲混在 final 里），排序为准、阈值筛仅参考
@@ -855,6 +919,7 @@ class SharedKnowledge:
         # 硬凭据(file/test/grep): 服务端机械验证。软凭据(reasoning/analogy): 结构校验。
         # **不阻断录入**（warn+record 非reject）：经验仍存，但降权标记。后续检索排序靠后/可过滤。
         _proof_missing = False
+        _proof_invalid = False
         try:
             from nexusos_xdr.credential import verify_proof
             from nexusos_mem._vault_env import VAULT_ROOT as _VR
@@ -867,6 +932,14 @@ class SharedKnowledge:
                 import sys as _sys_p2
                 print(f"[Task405] add_knowledge proof_missing: title={title[:40]!r} "
                       f"(warn+record降权confidence×0.5, 不阻断录入)", file=_sys_p2.stderr, flush=True)
+            elif not _proof_ok:
+                # 2612130128（未决池 #2631 第一处）：正文里有指针、只是校验不过的，从前照样全权重
+                # （_proof_ok 取回来了没用上）。校验函数返回的三个值分得出「没有指针」与「有指针但过不了」，
+                # 所以另打一个标签：两种的补救办法不同（补一个指针 / 修好这个指针），降权幅度一样。
+                _proof_invalid = True
+                import sys as _sys_pi
+                print(f"[2612130128] add_knowledge 指针校验不过（{_proof_type}）: title={title[:40]!r} "
+                      f"(warn+record降权confidence×0.5, 不阻断录入)", file=_sys_pi.stderr, flush=True)
         except ImportError:
             pass  # credential 模块不可用时跳过（不标 proof_missing）
         except Exception as _pe:
@@ -883,6 +956,10 @@ class SharedKnowledge:
         if verification_source and verification_source not in final_tags:
             final_tags.append(f"verified_by:{verification_source}")
         # Task405: 无 proof 的经验标 proof_missing + 降权 confidence×0.5
+        # 2612130128：指针校验不过的同样降权，标签是 proof_invalid（与缺指针的降权幅度一样）
+        if _proof_invalid:
+            final_tags.append("proof_invalid")
+            confidence = confidence * 0.5
         if _proof_missing:
             final_tags.append("proof_missing")
             confidence = confidence * 0.5
@@ -956,6 +1033,8 @@ class SharedKnowledge:
                         "UPDATE knowledge SET superseded_by = %s WHERE id = %s",
                         (existing_id, supersedes),
                     )
+                    # 任务 2612130128（未决池 #2641）：这条路也在同一次提交里补上取代边
+                    _record_supersedes_edge_safely(conn, cur, existing_id, supersedes)
                 try:
                     conn.commit()
                 except Exception:
@@ -1012,9 +1091,9 @@ class SharedKnowledge:
             INSERT INTO knowledge
                 (source_agent, knowledge_type, title, content, tags, project, path,
                  shadow_code, confidence, embedding, content_hash, verified_at,
-                 context_coord, entity_type, tokens_zh)
+                 context_coord, entity_type, tokens_zh, confidence_source)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    CASE WHEN %s IS NOT NULL THEN NOW() ELSE NULL END, %s, %s, %s)
+                    CASE WHEN %s IS NOT NULL THEN NOW() ELSE NULL END, %s, %s, %s, %s)
             RETURNING id
         """, (
             effective_agent_id, knowledge_type, title, content,  # Task 284 P0-A: self.agent_id → effective_agent_id
@@ -1022,6 +1101,10 @@ class SharedKnowledge:
             embedding, content_hash, embedding, context_coord_json,
             knowledge_type,  # Task655: entity_type=knowledge_type 写入侧防回归（存量已回填，新行不再 NULL）
             tokens_zh_val,  # task/1452: jieba 预分词（off=NULL 与旧轨一致；on=空格分词串）
+            # 2612130128（未决池 #2631 第二处）：验证来源如实记进库里的来源字段；没有来源的记库里的缺省值。
+            # 2612130229（未决池 #2655）：列宽已加宽至 varchar(64)，不再按 16 截断；
+            # 超过 CONFIDENCE_SOURCE_MAX(64) 时截到上限并向 stderr 打一行提醒（全称仍存于 verified_by 标签）。
+            _normalize_confidence_source(verification_source),
         ))
         # Task 337 verified_at 语义注释：上方 CASE WHEN %s(embedding) IS NOT NULL THEN NOW()
         # 的语义是"有 embedding 就 NOW()"，实际含义更接近"embedded_at"。字段名 verified_at
@@ -1058,6 +1141,8 @@ class SharedKnowledge:
                 "UPDATE knowledge SET superseded_by = %s WHERE id = %s",
                 (kid, supersedes),
             )
+            # 任务 2612121932：同一次提交里补上取代边（边与这一栏一起成功，或一起失败）
+            _record_supersedes_edge_safely(conn, cur, kid, supersedes)
         try:
             conn.commit()
         except Exception:
@@ -1105,7 +1190,10 @@ class SharedKnowledge:
     def supersede_knowledge(self, old_id: int, new_id: int) -> bool:
         """把旧知识条目标记为被 new_id 取代（task 253 P1-5）。
 
-        被取代的条目不再出现在任何检索结果中，但物理保留（审计/回溯）。
+        物理保留（审计/回溯）。检索接口缺省打开一跳扩展时，被取代的条目仍可被召回，
+        返回里带着「被谁取代」的指引；只在关着一跳扩展时它才不出现（任务 2612121932 改准：
+        从前这里写的是「不再出现在任何检索结果中」，与实际不符）。
+        同一次提交里补上取代边（任务 2612121932）：边表出问题不让这次标记失败，只记日志。
         不做级联：A→B→C 链上只需保证每个旧条目都有 superseded_by 即可。
 
         Returns:
@@ -1118,6 +1206,9 @@ class SharedKnowledge:
             (new_id, old_id),
         )
         ok = cur.rowcount > 0
+        if ok and old_id != new_id:
+            # 任务 2612121932：同一次提交里补上取代边；指向自己的不写
+            _record_supersedes_edge_safely(conn, cur, new_id, old_id)
         try:
             conn.commit()
         except Exception:
@@ -1414,7 +1505,7 @@ class SharedKnowledge:
         """
         result = result.lower().strip()
         if result not in ("success", "partial", "failed", "pending", "not_applicable"):
-            return {"ok": False, "error": f"result 必须是 success/partial/failed/pending/not_applicable, 得到: {result}"}
+            return {"ok": False, "status": 400, "error": f"result 必须是 success/partial/failed/pending/not_applicable, 得到: {result}"}
 
         # 2611230960 丙：记录编号在入口漏网时也兜住（原 int() 直接抛 ValueError → 外层 500）
         try:
@@ -1450,7 +1541,7 @@ class SharedKnowledge:
         if exp_id is None:
             exp_id = _orow944[2]
         if exp_id is None:
-            return {"ok": False, "error": "exp_id 缺失且套用记录无 target_id（零写入）"}
+            return {"ok": False, "status": 400, "error": "exp_id 缺失且套用记录无 target_id（零写入）"}
         _owner944 = (_orow944[0] or "").strip()
         _adopted944 = (_orow944[1] or "") == "adopted"
         # 调用方身份：by 优先；缺省按旧行为取 agent_id 参数 / kb 实例身份（向后兼容既有调用方）
@@ -2360,3 +2451,34 @@ class SharedKnowledge:
 
     def __exit__(self, *args):
         self.close()
+
+
+def _record_supersedes_edge_safely(conn, cur, new_id: int, old_id: int) -> bool:
+    """写入接口取代旧条目时，在调用方的事务里补一条取代边（任务 2612121932）。
+
+    边与「被谁取代」的更新一起成功、或一起失败；同一次取代重复做不重复（边表的唯一约束即忽略）；
+    指向自己的不写。只用调用方的游标：不提交事务、不切自动提交、不建表（会自己提交的 add_relation
+    与会切自动提交的 ensure_schema 都不能在写入接口的事务中间调）。边表不存在这类环境问题不让知识
+    的写入失败：放在存档点里试，失败就退回存档点、记一条带新旧两个编号的日志，事务照常往下走。
+    """
+    import contextlib
+    import logging
+
+    from nexusos_mem import relation as _relation
+
+    try:
+        with conn.cursor() as _sp:
+            _sp.execute("SAVEPOINT supersedes_edge")
+        _relation.record_supersedes_edge(cur, new_id, old_id)
+        with conn.cursor() as _sp:
+            _sp.execute("RELEASE SAVEPOINT supersedes_edge")
+        return True
+    except Exception as _exc:  # 知识已经写了，缺边不能让它回滚——退回存档点、记日志
+        with contextlib.suppress(Exception):
+            with conn.cursor() as _sp:
+                _sp.execute("ROLLBACK TO SAVEPOINT supersedes_edge")
+        logger = logging.getLogger(__name__)
+        logger.warning(
+            "[2612121932] 取代边没写上（旧条目=%s 新条目=%s）：知识写入不受影响，等回填补边；%s",
+            old_id, new_id, _exc)
+        return False

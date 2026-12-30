@@ -10,6 +10,7 @@ from pathlib import Path
 
 __all__ = [
     "SECRET_DIR_MODE",
+    "TASK_CONTEXT_PREFIX",
     "TMP_DIR_MODE",
     "VAULT_MISSING_REMEDIATION",
     "ZONES",
@@ -17,7 +18,9 @@ __all__ = [
     "auto_scripts_dir",
     "expand_env",
     "nexus_home",
+    "nexus_tmp_dir",
     "subpath",
+    "task_context_file",
     "task_root",
     "vault_root",
 ]
@@ -36,6 +39,8 @@ VAULT_MISSING_REMEDIATION = (
 ZONES = ("xdr", "secrets", "mem", "tmp", "trash", "gate", "logs", "tasks")
 SECRET_DIR_MODE = 0o700  # secrets/ 含凭据：700（design §1.2）
 TMP_DIR_MODE = 0o700     # tmp/ 含 dispatch 临时上下文：700（design §1.2）
+TASK_CONTEXT_PREFIX = "nexus_current_task_"  # 总线写、检索服务读，文件名只在这里定义
+
 
 # 布局版本轴（design §7）：独立于包 semver 的目录布局版本，目录树破坏性
 # 变更时 +1 并随发布提供 nexus migrate；doctor/update 与 .nexus/config.toml
@@ -111,6 +116,25 @@ def task_root() -> Path:
 def subpath(*parts: str) -> Path:
     """$NEXUS_HOME 下子路径（parts 首段应为 ZONES 区名）。"""
     return nexus_home().joinpath(*parts)
+
+
+def nexus_tmp_dir() -> Path:
+    """运行期小文件目录（任务上下文文件、循环目标文件等）：env NEXUS_TMP_DIR（绝对才用）> $NEXUS_HOME/tmp。
+
+    只取路径、不建目录。环境变量设了但不是绝对路径时按未设处理（回落默认）而不是报错：
+    总线把它包在「不阻塞」的容错块里，报错等于悄悄关掉这项功能。
+    """
+    raw = os.environ.get("NEXUS_TMP_DIR", "").strip()
+    if raw:
+        p = Path(raw).expanduser()
+        if p.is_absolute():
+            return p
+    return subpath("tmp")
+
+
+def task_context_file(agent: str) -> Path:
+    """任务上下文文件（某个执行者当前在做哪张单）的路径；只取路径，不建目录。"""
+    return nexus_tmp_dir() / f"{TASK_CONTEXT_PREFIX}{agent}.txt"
 
 
 def expand_env(value: str) -> str:

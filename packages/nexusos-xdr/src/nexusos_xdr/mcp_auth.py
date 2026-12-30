@@ -180,8 +180,8 @@ class MCPHeaderAuthGate:
         body = _json.dumps({
             "error": "unauthorized",
             "detail": f"/mcp 需 Authorization: Bearer <search_cred|l2_dispatch_cred>（{reason}）",
-            "hint": "凭据三来源：①xdr register 响应的 search_credential_id ②dispatch 副本 frontmatter "
-                    "③静态文件 05-System/Agent/<name>/search_cred.txt",
+            "hint": "凭据来源：①dispatch 副本 frontmatter ②05-System/Agent/<name>/ 下的静态检索凭据文件（register 签发后写入，"
+                    "统一检索命令自动读）；register 响应里的 search_credential_id 自 2612251444 起只回尾 4 位掩码，不能当凭据用",
         }, ensure_ascii=False).encode()
         await send({
             "type": "http.response.start",

@@ -931,6 +931,23 @@ def is_real_apply(attempt: Dict[str, Any]) -> bool:
     return _exp_referenced_in_reports(exp_id, created, created + REAL_APPLY_REF_WINDOW)
 
 
+def real_result_counts(success: int, partial: int, failed: int,
+                       not_applicable: int, pending: int, total: int) -> Dict[str, Any]:
+    """真实结果率的算式（只做算术，取数在调用方）。
+
+    为什么单列这个口径：回填率把「不适用」和「待回填」都算成已回填，读起来很高，
+    却回答不了「套用过的经验里有多少真拿到了成功、部分或失败的结论」。
+    真实结果率的分子只认这三种结果，分母是全部套用记录。
+    """
+    judged = success + partial + failed
+    return {
+        "real_result_count": judged,
+        "real_result_rate": round(judged / total, 4) if total else None,
+        "not_applicable_count": not_applicable,
+        "pending_count": pending,
+    }
+
+
 def fetch_real_apply_stats(kb) -> Dict[str, Any]:
     """Task546: 真套用分母统计（回填率/多主一致性的新分母）。
 
@@ -1010,14 +1027,36 @@ def fetch_real_apply_stats(kb) -> Dict[str, Any]:
                 "WHERE action='apply_attempt' AND outcome = 'not_applicable'"
             )
             stale_adj = cur3.fetchone()[0]
+            cur3.execute(
+                "SELECT count(*) FILTER (WHERE outcome = 'success'), "
+                "count(*) FILTER (WHERE outcome = 'partial'), "
+                "count(*) FILTER (WHERE outcome = 'failed'), "
+                "count(*) FILTER (WHERE outcome = 'not_applicable'), "
+                "count(*) FILTER (WHERE outcome IS NULL OR outcome = 'pending'), "
+                "count(*) FROM agent_activity WHERE action='apply_attempt'"
+            )
+            _success, _partial, _failed, _not_applicable, _pending, _attempts = cur3.fetchone()
         finally:
             cur3.close()
     else:
         raw_all, filled_col, stale_adj = len(rows), numerator, 0
+        _outcomes = [r.get("outcome") for r in rows]
+        _success = _outcomes.count("success")
+        _partial = _outcomes.count("partial")
+        _failed = _outcomes.count("failed")
+        _not_applicable = _outcomes.count("not_applicable")
+        _pending = sum(1 for o in _outcomes if o in (None, "pending"))
+        _attempts = len(rows)
+    result_stats = real_result_counts(
+        _success, _partial, _failed, _not_applicable, _pending, _attempts)
     return {
         "denominator": denominator,       # 真套用数（新分母，U8 口径）
         "numerator": numerator,           # 有 outcome 回填
         "rate": rate,                     # 回填率（新，U8 口径）
+        "real_result_count": result_stats["real_result_count"],
+        "real_result_rate": result_stats["real_result_rate"],
+        "not_applicable_count": result_stats["not_applicable_count"],
+        "pending_count": result_stats["pending_count"],
         "cutoff": REAL_APPLY_CUTOFF.isoformat(),
         "legacy_pending_excluded": legacy,  # cutoff 前存量（排除）
         "raw_attempt_count": len(rows),   # cutoff 后全部（旧分母口径）
