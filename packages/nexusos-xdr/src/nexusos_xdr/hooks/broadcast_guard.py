@@ -110,8 +110,16 @@ def _write_trace() -> None:
         pass
 
 
-_AGENT_SUFFIX = _AGENT_NAME.removeprefix("zcode")
-PENDING_FILE = Path.home() / ".zcode" / f"nexus-broadcast-pending{_AGENT_SUFFIX}.jsonl"
+# pending 路径派生只有一处真源：同目录的 _adapter_paths.py（与 bash 侧 adapter_lib.sh 逐字同规则，任务 2612230105）。
+# 本模块随 hooks 一起部署；部署副本还没带上它时退回内联派生，口径相同，部署同步后自动切回。
+try:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from _adapter_paths import pending_path
+except ImportError:
+    def pending_path(agent: str) -> Path:
+        return Path(os.environ.get("NEXUS_ZCODE_STATE_DIR") or (Path.home() / ".zcode")) / f"nexus-broadcast-pending{agent.removeprefix('zcode')}.jsonl"
+
+PENDING_FILE = pending_path(_AGENT_NAME)
 
 # 处理指令（参考 nexus-broadcast-lib.sh 的 WAKE_PROMPT，简化为本 hook 直接生成；
 # 署名按 env 派生——zcode2 窗口注入的回传指令必须以 zcode2 名义应答。

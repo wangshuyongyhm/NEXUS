@@ -42,6 +42,20 @@ def _mask_obj(obj):
     return obj
 
 
+def mask_credential_tail(cred_id: str) -> str:
+    """注册类 API 响应用的掩码：只留尾 4 位（cred_…a1b2），与 mask_credential_ref（前 8 位，台账/回调正文用）分工。
+
+    为什么要在响应里就掩掉（任务 2612251444 第一层，用户 12-28 批准）：全值回显在响应里，拿到的人第一反应是把它拼进
+    命令文本——撞凭据类守卫、建出一张误单（MEM#151791 早有记录：文档知道防不住手滑，所以要结构防呆）。
+    全值只经一条正路流通：服务端签发后写 05-System/Agent/<名>/ 下的静态检索凭据文件，封装的检索 / 回调命令去读。
+    形状不对的输入（不是签发格式）一个原样字符都不留。
+    """
+    s = str(cred_id or "")
+    if not CRED_ID_RE.fullmatch(s):
+        return "cred_…" if s.startswith("cred_") else "…"
+    return s[:5] + "…" + s[-4:]
+
+
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -203,7 +217,9 @@ def verify_credential(
             bearer 一致性，防 A 的凭据被 B 冒用；空串跳过该层向后兼容）
 
     Returns:
-        (valid, detail): valid=True 时 detail="凭据有效"，False 时 detail=失败原因
+        (valid, detail): valid=True 时 detail="凭据有效"，False 时 detail=失败原因。
+        失败原因里出现的凭据号是打码引用（前 8 位加省略号），不带全文（2612120047）——
+        这句提示会进回调接口的 403 响应、MCP 的拒绝消息与签收判定，读者不一定是出示凭据的人
     """
     if not credential_id:
         return False, "无 credential_id"
@@ -225,7 +241,10 @@ def verify_credential(
         conn.close()
 
         if row is None:
-            return False, f"凭据不存在: {credential_id}"
+            # 2612120047：提示里不带凭据号全文，换成打码引用（前 8 位加省略号）。
+            # 这句提示会原样进回调接口的 403 响应、MCP 的拒绝消息与签收判定；回调那一头的凭据号是台账里
+            # 这张单的，不该让不带凭据的调用方读到。查库用的还是全号，只有提示打码。
+            return False, f"凭据不存在: {mask_credential_ref(credential_id)}"
 
         cred_type, bearer, issued_at, expires_at, prerequisites, lease_token, signature, status = row
 
@@ -263,8 +282,10 @@ def verify_credential(
         return True, f"凭据有效 (bearer={bearer}, lease={lease_token})"
 
     except Exception as e:
-        logger.warning(f"[credential] 校验异常 ({credential_id}): {e}")
-        return False, f"校验异常: {type(e).__name__}: {e}"
+        # 2612120047：日志与返回的提示里，凭据号换成打码引用；异常消息也过一遍打码——
+        # 数据库驱动报错时可能把查询参数原样带出来，这是一条间接的回显路。
+        logger.warning(f"[credential] 校验异常 ({mask_credential_ref(credential_id)}): {mask_credential_ref(e)}")
+        return False, f"校验异常: {type(e).__name__}: {mask_credential_ref(e)}"
 
 
 def archive_expired_credentials() -> dict:
@@ -323,8 +344,15 @@ def verify_proof(text: str, project_root: str = "") -> tuple[bool, str, str]:
     if not text:
         return False, "none", "无文本"
 
-    # 提取所有 proof:type:value 模式（value 可选, 如 proof:user_endorsement 无值也匹配）
-    _PROOF_RE = _re.compile(r"proof:(\w+)(?::([^\n]+))?", _re.IGNORECASE)
+    # 提取所有 proof:type:value 模式（value 可选, 如 proof:user_endorsement 无值也匹配）。
+    # 2612130231（未决池 #2673）：旧正则 ([^\n]+) 贪婪匹配到整行末尾，一行写多个指针
+    # （以空白或半角/全角竖线 | / ｜ 隔开）时，第一个指针会把后续指针整段吞进 value 导致误判。
+    # 现改为非贪婪匹配，并在「下一个 proof:<type> 及其前置分隔符」或行尾处停止：
+    # 一行单个指针时结果与改前逐字相同（含路径带中文/空格及软凭据）；一行多个时逐个独立校验。
+    _PROOF_RE = _re.compile(
+        r"proof:(\w+)(?::([^\n]+?)(?=(?:\s*[|\uFF5C;；,，、]\s*|\s+)proof:\w+(?::|\b)|\r?\n|$))?",
+        _re.IGNORECASE,
+    )
     matches = _PROOF_RE.findall(text)
     if not matches:
         return False, "none", "无 proof 证据指针"
