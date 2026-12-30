@@ -51,20 +51,46 @@ items:
       # 扫 task.md 找疑似硬编码阈值(数字 + 单位/关键词),无依据则失败
       # 注意:必须用 literal scalar(|) 不能用 folded scalar(>)
       # folded 会把注释行和代码行折叠成一行,# 注释会吞掉后面的代码赋值
+      # 2612111836（池 #2014，用户 12-11 裁定「只修错」）：依据词要落在硬编码命中行的
+      #   同一行或上下两行之内才算依据——以前全文任意一处有「依据/实测」就整体放行，
+      #   任务书里别处顺带出现「依据」两个字也能过。存量校准（2512 份任务书）：
+      #   旧口径判不过 105 份，新口径 549 份——多出来的 444 份是以前靠远处的依据词放行的，
+      #   以后任务书里带单位的数字旁边要写明实测依据。cmd 体零花括号（校准回归会查）。
       cmd: |
         f="{task_dir}/input/task.md"
         if [ ! -f "$f" ]; then echo "task.md 不存在"; exit 1; fi
         # 抓疑似硬编码:数字+ms/s/MB/GB/阈值/≥/≤ 等（2611111546：ms/s 加 \b 词边界——
         # 「check_D1 status=ok」的「1 s」被当「1 秒」误拦，2611111433 实踩 task/2611111442 验收行；
         # \b 后「360 s」「500 ms」「10ms」真硬编码仍命中、「1 status」不命中，实测八例定谳）
-        hits=$(grep -nE "[0-9]+ ?(ms\b|s\b|MB|GB|阈值|≥|≤|>|<)" "$f" | wc -l | tr -d ' ')
-        # 抓"实测/measure/bench"等依据关键词
-        evid=$(grep -ciE "实测|measure|bench|依据|基准" "$f")
-        if [ "$hits" -gt 0 ] && [ "$evid" -eq 0 ]; then
-          echo "发现 $hits 处疑似硬编码,但无实测依据"
+        # 记下命中行的行号
+        hitlines=$(grep -nE "[0-9]+ ?(ms\b|s\b|MB|GB|阈值|≥|≤|>|<)" "$f" | cut -d: -f1)
+        hits=$(printf '%s\n' "$hitlines" | grep -c . | tr -d ' ')
+        total=$(wc -l < "$f" | tr -d ' ')
+        # 依据词只认落在命中行同一行或上下两行之内的：逐个命中行取上下两行的窗口来看。
+        # 有一行命中就输出一个 x，最后数行数（循环跑在管道里，不靠变量切分，sh 与 zsh 下结果一样）
+        evid=$(printf '%s\n' "$hitlines" | grep . | while read -r n; do
+          a=$((n - 2)); [ "$a" -lt 1 ] && a=1
+          b=$((n + 2)); [ "$b" -gt "$total" ] && b=$total
+          if sed -n ""$a","$b"p" "$f" | grep -qiE "实测|measure|bench|依据|基准"; then echo x; fi
+        done | wc -l | tr -d ' ')
+        # 全文的依据词数（只为把话说清楚：有依据词但都离命中行很远）
+        far=$(grep -ciE "实测|measure|bench|依据|基准" "$f" || true)
+        if [ "$hits" -eq 0 ]; then
+          echo "hardcode 检查通过(疑似 0)"
+        elif [ "$evid" -eq "$hits" ]; then
+          echo "hardcode 检查通过(疑似 $hits 行,全部命中行的同一行或上下两行内有实测依据)"
+        elif [ "$evid" -gt 0 ]; then
+          # 2612300105（评估报告 P6）：逐命中行判定——以前任一命中行有依据即整体放行
+          # （一行有依据全体放行的旁路），改为每行独立判，缺依据的行数点名报出。
+          echo "发现 $hits 行疑似硬编码:其中 $((hits - evid)) 行的同一行或上下两行内没有实测依据（$evid 行有）——每处数字旁边都要写明实测依据" >&2
+          exit 1
+        elif [ "$far" -gt 0 ]; then
+          echo "发现 $hits 行疑似硬编码:全文有 $far 处依据词,但没有一处落在命中行的同一行或上下两行内——数字旁边写明实测依据" >&2
+          exit 1
+        else
+          echo "发现 $hits 行疑似硬编码,但无实测依据" >&2
           exit 1
         fi
-        echo "hardcode 检查通过(疑似 $hits,依据 $evid)"
       expect_rc: 0
       timeout: 10
 
@@ -109,6 +135,10 @@ items:
   # 🔴 cmd 禁裸花括号组/{}/f-string(MEM#62616: str.format 整串回退致
   #    {task_dir} 占位符失效)——python 体零花括号, 变量经 env 传入,
   #    env 缺省用 ${{VAR:-x}} 双花括号形态(init.yaml I1 同款先例)。
+  # 2612111841（用户 12-11 第 10 条）：任务书头部声明了 writes（写入范围）时，只拿声明的范围去比，
+  #    不再拿全文提到的路径去比；对方声明了就用对方声明的，没声明就退回对方全文提到的路径（保守）。
+  #    操作声明那一道同理。没声明时与从前逐字相同。判定逻辑挪进了 _checks/_writescope.py
+  #    （下划线开头，不是检查类型；类型仍是 command）。场景配置每次现读，这一项不用重启总线就生效。
   - id: D7
     name: 并行冲突消费
     auto: true
@@ -116,76 +146,9 @@ items:
     check:
       type: command
       cmd: |
-        TASK_DIR="{task_dir}" CALLER="{agent}" XDR_URL="${{XDR_URL:-http://127.0.0.1:19998}}" python3 - <<'PYEOF'
-        import json, os, re, sys, urllib.request
-        xdr = os.environ.get('XDR_URL') or 'http://127.0.0.1:19998'
-        task_dir = os.environ.get('TASK_DIR') or ''
-        me = os.environ.get('CALLER') or ''
-        def fetch(url):
-            try:
-                with urllib.request.urlopen(url, timeout=4) as r:
-                    return json.loads(r.read().decode('utf-8', 'replace'))
-            except Exception as e:
-                print('[D7] fetch 失败(放行): %s %s' % (url, e))
-                return None
-        # 2611230882 收窄（用户裁定 U12）：旧判法按「目录前缀相同」报，近半派单都响。
-        # 改为只认任务书/参考件里点名的**具体文件**（带扩展名、至少两级）与在途任务点名的
-        # 具体文件同路径才算冲突；两边只给目录、给不出文件名单的不算；判不出就不报。
-        # 旧 dom_pat/domains 保留在注释里可逆。
-        # 注意：旧 dom_pat 用 \\u4e00-\\u9fff 写中文范围——YAML 块标量里双反斜杠原样落、正则引擎
-        # 再解一次得到字面量 'u4e00' 不是范围，中文路径（自动化脚本 等）一直匹配不到（2611230882 实证）。
-        # 现用 [^\s/]+ 直接表示「路径段字符」，不依赖转义，中英文路径都能抽。
-        # dom_pat = re.compile(r'(?:05-System|01-Projects|02-Areas|03-Daily|04-Templates|06-Memory|task)/[0-9A-Za-z_\-\\u4e00-\\u9fff]+(?:/[0-9A-Za-z_\-\\u4e00-\\u9fff]+)?')
-        file_pat = re.compile(r'(?:05-System|01-Projects|02-Areas|03-Daily|04-Templates|06-Memory|task)/(?:[^\s/`\'"()]+/)+[^\s/`\'"()]+\.(?:py|sh|md|yaml|yml|json|toml|plist|txt|js|ts|ets)')
-        def files(text):
-            out = []
-            for m in file_pat.findall(text or ''):
-                if m not in out:
-                    out.append(m)
-            return out
-        my_md = ''
-        try:
-            with open(task_dir + '/input/task.md', encoding='utf-8', errors='replace') as f:
-                my_md = f.read()
-        except OSError:
-            pass
-        try:
-            with open(task_dir + '/input/references.md', encoding='utf-8', errors='replace') as f:
-                my_md += '\n' + f.read()
-        except OSError:
-            pass
-        my_dom = files(my_md)
-        conflicts = []
-        ts = fetch(xdr + '/task_state')
-        if ts:
-            for t in ts.get('active') or []:
-                tp = t.get('task_path') or ''
-                if not tp or tp.startswith(task_dir):
-                    continue
-                try:
-                    with open(tp, encoding='utf-8', errors='replace') as f:
-                        their_dom = files(f.read())
-                except OSError:
-                    continue
-                overlap = [d for d in their_dom if d in my_dom]
-                if overlap:
-                    conflicts.append('active 任务 %s(%s, 同文件: %s)' % (t.get('task_id', '?'), t.get('callee', '?'), ','.join(overlap[:4])))
-        ol = fetch(xdr + '/session/op-log?within=120')
-        if ol:
-            for op in ol.get('ops') or []:
-                if op.get('agent') == me:
-                    continue
-                tgt = op.get('target') or ''
-                for d in my_dom:
-                    if d and d == tgt:
-                        conflicts.append('op-log 120s: %s %s %s' % (op.get('agent', '?'), op.get('op', '?'), tgt[:80]))
-                        break
-        if conflicts:
-            # 2611230882：降为一行提示——仅真同文件时出现，不展开明细
-            print('[D7] 提示：可能与在途任务改到同一个文件（%s）' % '; '.join(conflicts[:3]), file=sys.stderr)
-            sys.exit(1)
-        print('[D7] 无同文件冲突(task_state active + op-log 120s)')
-        PYEOF
+        WS="{vault_root}/05-System/自动化脚本/pypi/nexusos-gate/src/nexusos_gate/etc/gates/_checks/_writescope.py"
+        if [ ! -f "$WS" ]; then echo "[D7] 找不到辅助脚本 _writescope.py（vault_root 没解析出来），放行" >&2; exit 0; fi
+        TASK_DIR="{task_dir}" CALLER="{agent}" XDR_URL="${{XDR_URL:-http://127.0.0.1:19998}}" python3 "$WS" d7
       expect_rc: 0
       timeout: 10
 
@@ -195,6 +158,8 @@ items:
   # (单集成仓+任务级 worktree)——机制不靠自觉，派发源头强制。REJECT 级。
   # 契约关键词 nexus-wt / 集成仓 main / merge 回 main 任二命中即过；
   # 非代码任务(无 lib/.dart/.py/.sh/src/ 关键词)跳过。
+  # 2612111841：任务书头部声明了 writes 时按声明判是不是代码任务（只读或只有文档就直接通过）；
+  #    没声明时与从前相同。这是插件里的改动，总线进程里加载着的旧插件要等重启才用上（命令行门禁即时生效）。
   - id: D8
     name: 代码任务 worktree 契约
     auto: true
@@ -240,12 +205,253 @@ items:
       cmd: |
         f="{task_dir}/input/task.md"
         if [ ! -f "$f" ]; then echo "skip: task.md 不存在（D1 负责存在性）"; exit 0; fi
-        if grep -q "单变量" "$f"; then echo "D10 通过：单变量声明在场（§7.12）"; exit 0; fi
+        # 2612111836（池 #2014）：「单变量」要构成一个声明才算——有一个以「单变量」为题的段头，
+        # 或有一行以「单变量声明 / 单变量铁律」开头（清单项、引用块、加粗都认）。正文里顺带
+        # 出现「单变量」三个字（「只动一个变量——单变量」这类提醒）不再放行。
+        decl=0
+        if grep -qE '^#+[[:space:]][^#]*单变量' "$f"; then decl=1
+        elif grep -qE '^[>[:space:]]*([-*+][[:space:]]+)?\*?\*?单变量(声明|铁律)' "$f"; then decl=1
+        fi
+        if [ "$decl" -eq 1 ]; then echo "D10 通过：单变量声明段在场（§7.12）"; exit 0; fi
         hits=$(grep -E "对比|对照|A/B|AB 测试|实验|评测" "$f" | grep -vE "对比图|对比拼图|留对照|存 *[^ ]* *对照|对比终裁|对比试点|[0-9][0-9][0-9][0-9] ?对比|案例库对照|真实验证|选项A/B|破坏性实验" | wc -l | tr -d ' ')
         if [ "$hits" -gt 0 ]; then
-          echo "对比类任务书缺单变量声明段（触发词残留命中 $hits 行）——task-spec §7.12：对照实验一次只动一个变量，缺声明=1889 混变量翻车覆辙（花用户的钱）" >&2
+          echo "[D10] 对比类任务书缺单变量声明段（触发词残留命中 $hits 行）：正文里顺带出现「单变量」不算声明，要有以「单变量」为题的段或以「单变量声明」开头的条目（模板见 task-spec §7.12；缺声明=1889 混变量翻车覆辙）" >&2
           exit 1
         fi
         echo "D10 通过：非对比类任务书（触发词零残留）"
       expect_rc: 0
       timeout: 10
+
+  # D11: 目标是 Kimi 系时先探活(Task 2611270076,未决池 1650)——kimi 与 kimi2 共用一个
+  # 套餐:额度同一份、撞墙一起撞,算一路。两种情形拦派单:①另一个 Kimi 名下有在途任务;
+  # ②额度探活被拒(HTTP 429 或应答写明用量上限)。探不出来(网络不通/超时/看不懂)放行
+  # 并留一行「没探出来」——探活是帮忙不是闸门,探不出来就拦会把派给 Kimi 的单全堵死。
+  # 只对 kimi/kimi2 生效,其它目标「不适用」。不自动换号、不自动换人。插件 kimi_probe
+  # (真打 Kimi 接口一次:最小的真实对话,上限一个输出符;密钥只在内存里,不进任何输出)。
+  # 2612111841（用户 12-11 第 9、11 条）：其它目标不再只是「不适用」——下面的 passive_probe 为真时，
+  #    目标不是 Kimi 系也做被动判断（只读台账与在场心跳，不发对话，不花执行者额度），起步提醒级。
+  #    stale_minutes 可选：给了才按「超过多少分钟没响应」出提醒；起步不设（量过十四天台账，定不出阈值，
+  #    只报数）。复核日期 2026-12-18。这两个参数只有新版插件认；总线重启前进程里的旧插件不认、照旧「不适用」。
+  - id: D11
+    name: 目标是 Kimi 系时探活
+    auto: true
+    severity: REJECT
+    # passive_probe 写在条目这一级（不写进 check 段）：引擎会把条目级参数并进插件参数里，
+    # 而 D11 的 check 段保持只有 type 一项——既有用例钉着它必须恰好是「type: kimi_probe」。
+    passive_probe: true
+    check:
+      type: kimi_probe
+
+  # D12: DeepSeek 高峰时段不派(Task 2611270094,核心禁令 B15)——DeepSeek 按量计费,高峰价是空闲价的两倍。
+  # 高峰时段=北京时间周一至周五(不含法定节假日,清单见 etc/cn-holidays.txt)09:00-12:00、14:00-18:00,
+  # 含起点不含终点。高峰时段目标为 ds/ds2 的派单拦下并提示换人;上下文带 allow_peak_ds=1(用户当次明示
+  # 同意才带)时放行并留提醒。其它目标「不适用」。不自动换人。插件 peak_hours_ds;测试可用环境变量
+  # NEXUS_GATE_NOW 把「现在」定在某个时刻。新插件在总线进程启动时加载——加插件后要让总线那一路也用上,
+  # 须先重启总线、后落这一条(同 D11)。
+  - id: D12
+    name: DeepSeek 高峰时段不派
+    auto: true
+    severity: REJECT
+    check:
+      type: peak_hours_ds
+
+  # D13: 涉仓任务书必须声明目标仓与基线(软)——未决池 #2288 双仓事故防复发第 5 条(用户 12-09 批立项)。
+  # 背景: #2288 两份任务书都动了仓却没写清目标仓与基线,被动文档防不了主动失误,派单前由机器提醒。
+  # 判定(三态): ①任务书里仓关键词 0 行 → 不涉仓,通过;②仓关键词 >0 行且声明词 0 行 → 退出码 1 提醒
+  #   「涉仓未声明目标仓与基线,声明后本项即过」;③仓关键词 >0 行且声明词 >0 行 → 通过。
+  #   仓关键词: danhui-app / danhui-server / youliang_app / 仓库 / 仓根 / 目标仓 / 集成仓
+  #   声明词:   目标仓 / 基线 / 净态
+  # severity=WARN(不硬拦): 先上,观察两周误报率后再议升级。
+  #   提醒文本控制在 stderr 前 200 字内(command 插件失败时只截这么多),关键句放最前。
+  # 注意: literal scalar(|) 防折叠吞注释(D4 同款);cmd 体零花括号、不用区间量词(MEM#62616 / D10 实踩);
+  #   BSD grep -c 数的是行数,命中数按行计;grep -c 零命中时退出码 1,经管道取值不受影响。
+  # 自测: 任务 2612082032 output/files/selftest_d13.py 三例(涉仓有声明 / 涉仓无声明 / 不涉仓)。
+  - id: D13
+    name: 涉仓任务书声明目标仓与基线
+    auto: true
+    severity: WARN
+    check:
+      type: command
+      cmd: |
+        f="{task_dir}/input/task.md"
+        if [ ! -f "$f" ]; then echo "skip: task.md 不存在（D1 负责存在性）"; exit 0; fi
+        repo=$(grep -cE "danhui-app|danhui-server|youliang_app|仓库|仓根|目标仓|集成仓" "$f" | tr -d ' ')
+        if [ "$repo" -eq 0 ]; then echo "D13 通过：任务书不涉仓（仓关键词 0 行）"; exit 0; fi
+        decl=$(grep -cE "目标仓|基线|净态" "$f" | tr -d ' ')
+        if [ "$decl" -eq 0 ]; then
+          echo "[D13] 涉仓未声明目标仓与基线，声明后本项即过：任务书命中仓关键词 $repo 行，却没有「目标仓 / 基线 / 净态」任一声明词——在任务书写明目标仓与基线（例如：集成仓 = youliang_app，main = 某提交，净态开工）。出处：未决池 #2288 双仓事故防复发第 5 条" >&2
+          exit 1
+        fi
+        echo "D13 通过：涉仓 $repo 行，声明词 $decl 行"
+      expect_rc: 0
+      timeout: 10
+
+  # D14: 部署类任务书必须带「部署对齐声明」(软，灰度起步)——LOOP 2612082066 衍生，任务 2612082070；事故 MEM#140826。
+  # 背景: 多分支多 Agent 并行后 main 落后于生产已部署线(丹汇实证 main=188299d 缺三条已部署线)，
+  #   下一个任务从 main 基线拉分支出包=把生产面回滚(固定验证码重新生效、网关 401 复发)。派单前由机器提醒。
+  # 判定(四态): ①非部署类 → 不适用，通过；②部署类但没有「部署对齐声明」段 → 退出码 1 提醒补段；
+  #   ③有段但缺要素 → 退出码 1，点名缺哪几项；④三要素齐 → 通过。
+  # 部署类口径(frontmatter 的 deploy 开关优先: true 算，false 不算；没写开关时下面两条路认出一条就算):
+  #   路一 标题写明「第几波部署 / 合并部署」(波小?部署|合并部署)——这种标题只会出现在部署单上。
+  #   路二 三条同时满足:
+  #     ①标题(没有 title 行时取一级标题)含 部署/deploy/发版/release/上线到生产
+  #     ②正文至少 1 行写着直接的部署动作(部署到生产/上生产/上线到生产/出包部署/线上部署/发布到生产/重新部署)
+  #     ③去掉否定句与「部署前/另派」这类上下文之后，提到部署的行合计不少于 2 行(上一条，或 部署机/生产机/部署目录/部署源/ssh/scp)
+  #   2612082070 存量校准(task/*/input/task.md 共 2504 份，当时没有一份带 deploy 开关):
+  #     任务书给的候选口径「标题有部署词 + 正文有生产」命中 119 份，大半是不部署的功能单(写着「不部署生产」「回滚步骤原文」)；
+  #     定稿口径命中 48 份——目录名带部署词的 33 份，不带的 15 份(逐份看 11 份确是含部署动作的单)。
+  #     认不全: 目录名带部署词的 69 份里只认出 33 份，「部署批/部署窗口/上线到生产(第五波)」这类写法会漏，
+  #     所以 task-spec §7.13 要求部署单一律写 deploy: true。「回滚」「重发」不能当部署动作词(报告样板句、「重发 done」会误中)。
+  #     各条口径的数字在任务目录 output/files/d14-trigger-calibration.txt。
+  #   deploy: false 显式声明不是部署单(标题带「部署」的门禁单、复审单用它退出)。
+  # 三要素(只在「部署对齐声明」这一段里找，写在别处的 commit 不算):
+  #   ①生产当前 commit: 同一行里有「生产」和 7 位以上十六进制
+  #   ②部署源: 「部署源」那一行里有分支、也有 commit
+  #   ③祖先判定证据: 段里有 git merge-base --is-ancestor 这条命令，且有通过的结果(rc=0 / exit 0 / 通过 / 是祖先)
+  # severity=WARN(不硬拦)。🔴 升级 REJECT 的条件——三条同时满足才可升级，且须另立单、用户点头(参照 C13 先例):
+  #   ①灰度满 1 周 ②期间的命中逐条校准为零误报(误报指: 非部署单被提醒，或声明齐全仍被提醒) ③用户同意。
+  #   升级时只改下面 severity 一行，判定逻辑不动。
+  # 规则正文与模板: task-spec §7.13。巡检的另一半: nexus-monitor check_branch_drift.sh(分支漂移矩阵)。
+  # 注意: literal scalar(|) 防折叠吞注释(D4 同款); cmd 体零花括号、不用区间量词(MEM#62616 / D10 实踩)——
+  #   十六进制写成 [0-9a-f] 连拼 7 个再加 +; BSD grep -c 数的是行数, 零命中退出码 1, 后接管道取值不受影响。
+  # 提醒文本控制在 stderr 前 200 字内, 关键句放最前。自测: 任务 2612082070 output/files/selftest_d14.py。
+  - id: D14
+    name: 部署类任务书对齐声明
+    auto: true
+    severity: WARN
+    check:
+      type: command
+      cmd: |
+        f="{task_dir}/input/task.md"
+        if [ ! -f "$f" ]; then echo "skip: task.md 不存在（D1 负责存在性）"; exit 0; fi
+        # ① 是不是部署类: frontmatter 的 deploy 开关优先，没写就看标题与正文
+        flag=""
+        if [ "$(head -n 1 "$f")" = "---" ]; then
+          flag=$(sed -n '2,/^---[[:space:]]*$/p' "$f" | grep -iE '^deploy[[:space:]]*:' | head -n 1 | tr 'A-Z' 'a-z')
+        fi
+        title=$(grep -m 1 -iE '^title[[:space:]]*:' "$f")
+        [ -n "$title" ] || title=$(grep -m 1 -E '^# [^#]' "$f")
+        strong="部署到生产|部署生产|生产部署|上生产|上线到生产|部署上线|出包部署|部署到线上|线上部署|发布到生产|重新部署"
+        ctx="部署机|生产机|生产服务器|部署目录|部署源|部署分支|部署包|scp |ssh "
+        neg="不部署|不推送|不提交|禁止部署|不要部署|不得部署|不上生产|不直接部署|不碰生产|不动生产|未部署|无需部署|不需要部署|部署前|部署之前|部署由|另派|另单|不做|不涉及|回退"
+        deploy=0
+        case "$flag" in
+          *true*|*yes*|*1*) deploy=1 ;;
+          *false*|*no*|*0*) deploy=0 ;;
+          *)
+            if echo "$title" | grep -qE "波小?部署|合并部署"; then
+              deploy=1
+            elif echo "$title" | grep -qiE "部署|deploy|发版|release|上线到生产"; then
+              pos=$(grep -vE '^title[[:space:]]*:' "$f" | grep -E "$strong|$ctx" | grep -vE "$neg")
+              ns=$(printf '%s\n' "$pos" | grep -cE "$strong" | tr -d ' ')
+              np=$(printf '%s\n' "$pos" | grep -c . | tr -d ' ')
+              [ "$ns" -ge 1 ] && [ "$np" -ge 2 ] && deploy=1
+            fi ;;
+        esac
+        if [ "$deploy" -eq 0 ]; then echo "D14 不适用：非部署类任务书"; exit 0; fi
+        # ② 找「部署对齐声明」段: 从段头到下一个标题
+        if ! grep -qE '^##*[[:space:]].*部署对齐声明' "$f"; then
+          echo "[D14] 部署类任务书缺「部署对齐声明」段：补 ①生产当前 commit ②部署源(分支+commit) ③merge-base --is-ancestor 通过证据；不是部署单就在 frontmatter 写 deploy: false。出处 task-spec §7.13 / MEM#140826" >&2
+          exit 1
+        fi
+        sec=$(sed -n '/^##*[[:space:]].*部署对齐声明/,/^##*[[:space:]]/p' "$f" | sed '1d')
+        # ③ 三要素
+        hex="[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]+"
+        miss=""
+        # 2612181201（用户 2026-12-20 定向）：不在 git 里的部署目标（站点目录、仓外脚本）认一种写法——
+        # 段里写明「非 git 目标」，并以 生产当前 md5 / 部署源 / 改前留底(或改后) md5 三样代替 commit 与祖先判定；
+        # 判定级别与检查项不变，只是不再把这种目标报成缺要素。
+        if echo "$sec" | grep -qE "非 ?[Gg][Ii][Tt] ?目标"; then
+          nmiss=""
+          echo "$sec" | grep -qE "生产当前.*$hex" || nmiss="$nmiss ①生产当前md5"
+          echo "$sec" | grep -q "部署源" || nmiss="$nmiss ②部署源"
+          if ! echo "$sec" | grep -E "改前|留底|改后" | grep -qE "$hex"; then
+            nmiss="$nmiss ③改前留底md5(或改后md5)"
+          fi
+          if [ -n "$nmiss" ]; then
+            echo "[D14] 部署对齐声明(非 git 目标写法)缺要素:$nmiss ——写明「非 git 目标」并给出 生产当前 md5 / 部署源 / 改前留底 md5(或改后 md5)；模板见 task-spec §7.13" >&2
+            exit 1
+          fi
+          echo "D14 通过：非 git 目标写法三要素齐（生产当前 md5 / 部署源 / 改前留底 md5 或改后 md5）"
+          exit 0
+        fi
+        echo "$sec" | grep -qE "生产.*$hex" || miss="$miss ①生产当前commit"
+        if ! echo "$sec" | grep -qE "部署源.*$hex" || ! echo "$sec" | grep -qE "部署源.*(分支|branch|feat|fix-|main|master|release)"; then
+          miss="$miss ②部署源(分支+commit)"
+        fi
+        if ! echo "$sec" | grep -q "merge-base --is-ancestor" || ! echo "$sec" | grep -qE "rc=0|exit 0|通过|是祖先"; then
+          miss="$miss ③is-ancestor通过证据"
+        fi
+        if [ -n "$miss" ]; then
+          echo "[D14] 部署对齐声明缺要素:$miss ——三要素要写在这一段里才认，模板见 task-spec §7.13" >&2
+          exit 1
+        fi
+        echo "D14 通过：部署对齐声明三要素齐（生产 commit / 部署源 / is-ancestor 通过证据）"
+      expect_rc: 0
+      timeout: 10
+  # D15: 无 LOOP 承载的代码任务先四问澄清(硬)——_shared.md §LOOP 启动前澄清第 6 条(用户 2026-12-29 20:17「覆盖」裁定)，任务 2612292034。
+  # 背景: LOOP 有 CL1 把门(启动前澄清记录)，但没有 LOOP 承载的大派单此前不问——红线意图同样会漏到夜里才撞上。
+  # 判定(四态): ①任务书有 parent_anchor → LOOP 承载，通过(澄清由 LOOP 侧 CL1 管)；
+  #   ②D8 契约词(nexus-wt / 集成仓 main / merge 回 main)命中 <2 → 非代码任务，通过；
+  #   ③正文有「已澄清（来源=」或「启动前澄清记录」标记 → 通过；④其余 → 退出码 1，提示先四问澄清、记录写任务书头部。
+  # 契约词口径与 D8 插件(worktree_contract._CONTRACT_KWS)相同——「代码任务缺契约」由 D8 自己拦，这里只认契约段已在的单。
+  # severity=REJECT(规则原文是硬门)。注意: literal scalar(|) 防折叠(D4/D14 同款); cmd 体零花括号、不用区间量词(MEM#62616 / D10 实踩);
+  #   正则里不放多字节字符的方括号(总线进程可能是 C locale，按字节会误判)，全角/半角用字面量二选一；
+  #   BSD grep -c 数行数, 零命中退出码 1 但取值不受影响; 提醒文本控制在 stderr 前 200 字内, 关键句放最前。
+  # 自测: pypi/nexusos-gate/tests/test_2612292034_d15_clarify_marker.py(含五张回放 2020/2031/2032/2033/2040)。
+  - id: D15
+    name: 无 LOOP 承载的代码任务先四问澄清
+    auto: true
+    severity: REJECT
+    check:
+      type: command
+      cmd: |
+        f="{task_dir}/input/task.md"
+        if [ ! -f "$f" ]; then echo "skip: task.md 不存在（D1 负责存在性）"; exit 0; fi
+        anchor=$(grep -E '^parent_anchor:' "$f" | head -n 1 | tr -d "\"'" | sed 's/^parent_anchor:[[:space:]]*//')
+        case "$anchor" in ""|null|none|None|NULL|NONE|[~]) anchor="" ;; esac
+        if [ -n "$anchor" ]; then
+          echo "D15 通过：任务书有父锚（LOOP 承载），启动前澄清由 LOOP 侧 CL1 把门"
+          exit 0
+        fi
+        kw=0
+        grep -q "nexus-wt" "$f" && kw=$((kw+1))
+        grep -q "集成仓 main" "$f" && kw=$((kw+1))
+        grep -q "merge 回 main" "$f" && kw=$((kw+1))
+        if [ "$kw" -lt 2 ]; then echo "D15 不适用：非代码任务（worktree 契约词命中 $kw/3）"; exit 0; fi
+        mark=$(grep -cE "已澄清[[:space:]]*(（|\()[[:space:]]*来源[[:space:]]*(=|＝)|启动前澄清记录" "$f" | tr -d ' ')
+        if [ "$mark" -eq 0 ]; then
+          echo "[D15] 代码任务（无 LOOP 承载）缺启动前澄清记录：先向用户四问澄清，把澄清记录写进任务书头部——加一行「已澄清（来源=用户原话+时间）」或「启动前澄清记录」小节即过。出处 _shared.md §LOOP 启动前澄清第 6 条（用户 20:17「覆盖」裁定）" >&2
+          exit 1
+        fi
+        echo "D15 通过：代码任务，澄清标记 $mark 行"
+      expect_rc: 0
+      timeout: 10
+  # D16: 任务书结构 lint(硬)——坏碎片任务书不出门(任务 2612300116,用户 14:55 裁定立单;2612300851 坏碎片 4 连实证)。
+  # 三类: A 头部重复键(钩子拒注的根因) / B 正文自指段特征(标记串特征表在 _checks/task-book-fragment-markers.txt,改表即生效) /
+  #   C 同文重复标题。命中 2 类及以上 → 退出码 1(本项 REJECT);只中 1 类 → 退出码 0,说明里带「D16 WARN」
+  #   (命令型检查只认退出码,落不成真正的 WARN 记录;要落成记录得写成插件,插件要重启总线才加载)。
+  # 检查器本体是 _checks/_task_book_lint.py(下划线开头,不当插件加载),只用标准库;找不到检查器或没有 python3 → 放行并说明
+  #   (任务目录可能不在 Vault 下)。存量实测(2026-12-30):2934 份任务书 0 份会被拦,40 份只中 C 类。
+  # 自测: pypi/nexusos-gate/tests/test_2612300116_d16_task_book_lint.py。
+  # cmd 体只有 task_dir 一个占位符、零别的花括号,不用区间量词,不在方括号里放多字节字符(MEM#62616 / D10 / D15 同款)。
+  - id: D16
+    name: 任务书结构 lint（坏碎片）
+    auto: true
+    severity: REJECT
+    check:
+      type: command
+      cmd: |
+        f="{task_dir}/input/task.md"
+        lint="${{NEXUS_D16_LINT:-}}"
+        if [ ! -f "$f" ]; then echo "skip: task.md 不存在（D1 负责存在性）"; exit 0; fi
+        if ! command -v python3 >/dev/null 2>&1; then echo "skip: 没有 python3，放行"; exit 0; fi
+        if [ -z "$lint" ]; then
+          root="{task_dir}"
+          while [ "$root" != "/" ] && [ ! -d "$root/05-System/NEXUS-CONSTRAINT" ]; do root=$(dirname "$root"); done
+          lint="$root/05-System/自动化脚本/pypi/nexusos-gate/src/nexusos_gate/etc/gates/_checks/_task_book_lint.py"
+        fi
+        if [ ! -f "$lint" ]; then echo "skip: 找不到任务书 lint 检查器，放行"; exit 0; fi
+        python3 "$lint" "$f"
+      expect_rc: 0
+      timeout: 20

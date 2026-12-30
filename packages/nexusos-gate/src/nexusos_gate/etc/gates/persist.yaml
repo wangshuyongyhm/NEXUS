@@ -321,3 +321,13 @@ items:
     severity: WARN
     check:
       type: session_log_selfcheck
+
+  # P23: 任务目录文件里不许有本单签发的凭据号（Task 2612041605，池 1967）——先 WARN 跑几轮再议升 REJECT
+  # 对本批暂存的任务目录文件逐个比对这一单签发的凭据号（字典：总线任务记录 + 凭据库按任务绑定）；
+  # 命中报文件与次数；找不到任务记录的目录点名「没法判」。比对与字典都在 05-System/自动化脚本/taskdir-cred-scan.py。
+  - id: P23
+    name: 任务目录里没有本单签发的凭据号
+    auto: true
+    severity: WARN
+    check:
+      type: taskdir_credential_scan

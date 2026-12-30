@@ -9,6 +9,8 @@ required_context:
   - {name: from_state, desc: "源状态 S0-S11", required: true}
   - {name: to_state, desc: "目标状态 S0-S11", required: true}
   - {name: session_id, desc: "LOOP 会话标识", required: true}
+  - {name: loop_id, desc: "LOOP 编号（可选）：带了就按它判，不带按会话号精确匹配", required: false}
+  - {name: host_session, desc: "宿主会话号（可选）：与 session_id 一起做精确匹配", required: false}
 items:
   - id: ST1
     name: from/to 是合法状态枚举
@@ -35,3 +37,14 @@ items:
       cmd: 'python3 -c "import sys; A=dict(p.split(\"=\") for p in \"IDLE=S0|CLARIFYING=S1|STARTING=S2|ANALYZING=S3|DISPATCHING=S4|WAITING=S5|DECIDING=S6|VALIDATING=S7|PAUSED=S8|RESCUE=S9|COMPLETED=S10|FAILED=S11\".split(\"|\")); f=A.get(sys.argv[1],sys.argv[1]); t=A.get(sys.argv[2],sys.argv[2]); edges=\"S0->S1|S1->S2|S1->S0|S2->S3|S3->S4|S3->S10|S4->S5|S4->S9|S5->S7|S5->S6|S5->S9|S6->S3|S6->S8|S7->S3|S7->S10|S7->S9|S8->S3|S8->S0|S8->S1|S8->S8|S9->S4|S9->S11|S10->S0|S10->S3|S11->S0\".split(\"|\"); k=f+\"->\"+t; sys.exit(0 if k in edges else 1)" "{from_state}" "{to_state}"'
       expect_rc: 0
       timeout: 5
+  # 级别是 REJECT（硬拦）：2026-12-11 用户对这一项明确同意改成硬拦（会话 2612102139 第九章、MEM#141045），仅限这一项。
+  # 此前只告警，是依 2026-11-24「LOOP 启动前的目标澄清不设门禁硬查」的裁定（MEM#120779）；那次下线的 loop_start、loop_complete 两个场景不在这次同意之内。
+  - id: ST3
+    name: 进 LOOP 必须有通过检查的 LOOP.md
+    auto: true
+    severity: REJECT
+    check:
+      type: loop_anchor
+      # 2612041628：用插件类型、不写命令串（命令串要过 str.format，花括号易出错）。
+      # 2612111837：级别完全听这里写的——插件里「宽限期之前降为提醒」的那一段已经去掉，不通过就是不通过。
+      # 2612111839：目标状态是 S8（暂停）时不拦——进入或保持暂停不需要前提，LOOP.md 在跑、暂停、没有都放行；恢复运行（S8 到 S3）照常查。这一条只是注释，级别不动。

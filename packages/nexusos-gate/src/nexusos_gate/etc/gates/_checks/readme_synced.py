@@ -36,7 +36,7 @@ def _coerce_dirs(value, context: dict) -> list:
                 parsed = ast.literal_eval(s)
                 if isinstance(parsed, list):
                     return [str(d) for d in parsed if d]
-            except Exception:
+            except Exception:  # silent: 字面量解析不了就往下走逗号切分  # noqa: BLE001 字面量解析不了就往下走逗号切分
                 pass
             # 退化:逗号切分
             inner = s.strip("[]").strip()
@@ -69,7 +69,7 @@ def _parse_frontmatter(text: str) -> dict:
     try:
         loaded = yaml.safe_load(body)
         return loaded if isinstance(loaded, dict) else {}
-    except Exception:
+    except Exception:  # silent: YAML 解析失败按没有 frontmatter 处理（空字典），调用方会把「无 frontmatter」列进问题  # noqa: BLE001 YAML 解析失败按没有 frontmatter 处理（空字典）
         return {}
 
 
@@ -95,31 +95,40 @@ def check(params: dict, context: dict, agent: str) -> tuple:
         p = Path(d).expanduser()
         if not p.is_absolute():
             p = _vaultlink.vault_root() / p  # 相对路径锚 vault 根（gate 进程 cwd 不定，09071853）
+        shown = str(d)  # 提示里显示的名字；传的是文件路径时换成真正检查的那份 README（见下）
+        normalized = bool(p.suffix)  # 传的是文件路径（如 x.md）才会被归一到所在目录
         # 传文件路径（如 06-Memory/未决问题池.md）→ 归一到其所在目录查 README（09071853：7 处全误报根治）
         if p.suffix:
             p = p.parent
         readme = p / "README.md"
+        # 2612181201（用户 2026-12-20 定向）：归一之后提示仍写原文件，主控照字面误诊成「池文件里有旧日期」
+        # 多跑两轮门禁——改成写出真正检查的那份 README 的路径，并注明是由哪个文件归一来的；传目录的不变
+        if normalized:
+            try:
+                shown = f"{readme.relative_to(_vaultlink.vault_root())}（由 {d} 归一到所在目录）"
+            except ValueError:  # silent: README 不在 Vault 根下时 relative_to 才报错——不是故障，退回显示绝对路径，提示照样可用，所以不打日志
+                shown = f"{readme}（由 {d} 归一到所在目录）"
         if not readme.exists():
             # Task1879-A①: 目录无 README 不算漏更（task/NN/output 等大量目录本就无 README，
             # P4 升 REJECT 后会硬拦一切落盘=误报）——跳过不判
-            ok.append(d)
+            ok.append(shown)
             continue
         try:
             text = readme.read_text(encoding="utf-8", errors="ignore")
         except OSError as e:
-            issues.append(f"{d}: 读取失败({e})")
+            issues.append(f"{shown}: 读取失败({e})")
             continue
 
         fm = _parse_frontmatter(text)
         if not fm:
-            issues.append(f"{d}: 无 frontmatter")
+            issues.append(f"{shown}: 无 frontmatter")
             continue
 
         # updated 检查
         if today:
             updated = str(fm.get("updated", "")).strip()
             if updated != str(today).strip():
-                issues.append(f"{d}: updated={updated or '空'} ≠ {today}")
+                issues.append(f"{shown}: updated={updated or '空'} ≠ {today}")
 
         # file_count 合理性——Task1879-A③ 多口径容差（1877 后全库双口径并存：
         # 「全文件口径」（01-Projects 4991）/「md 口径」（06-Memory 8308）/
@@ -140,7 +149,7 @@ def check(params: dict, context: dict, agent: str) -> tuple:
                     if not in_cache:
                         actual_files_nocache += len(_files)
                     actual_md += sum(1 for _f in _files if _f.endswith(".md"))
-            except Exception:
+            except Exception:  # silent: 目录数不了就三个计数都记负一，下面按负一跳过 file_count 口径检查  # noqa: BLE001 目录数不了就三个计数都记负一，调用方跳过 file_count 口径检查
                 actual_md = actual_files = actual_files_nocache = -1
             if actual_md >= 0:
                 # (口径名, 实测值, 偏差, 容差)
@@ -156,9 +165,9 @@ def check(params: dict, context: dict, agent: str) -> tuple:
                     label, actual, diff, tol = min(calibers, key=lambda c: c[2] - c[3])
                     actuals_str = "/".join(f"{l}={a}" for l, a, _, _ in calibers)
                     issues.append(
-                        f"{d}: file_count={declared} vs 实测({actuals_str}) 全不命中(最小差 {diff} 超容差 {tol})"
+                        f"{shown}: file_count={declared} vs 实测({actuals_str}) 全不命中(最小差 {diff} 超容差 {tol})"
                     )
-        ok.append(d)
+        ok.append(shown)
 
     if issues:
         return False, f"{len(issues)} 处 README 漏更: " + "; ".join(issues)

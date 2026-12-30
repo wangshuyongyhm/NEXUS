@@ -12,7 +12,7 @@ triggers:
   - signal: session_register       # POST /session/register
     scenario: init
     auto_triggered: false          # 靠 Agent 主动调 gate_check(scenario=init)
-    grace_seconds: 300             # 注册后 5min 内应调 init gate
+    grace_seconds: 900             # 注册后 15min 内应调 init gate（2612181232 E5：原 300s 偏紧——zcode2 12-21 实测注册后 320s 才跑完 gate，超窗 20s 被误报；用户 00:25 批准 900）
 
   - signal: dispatch_sent          # POST /dispatch
     scenario: dispatch

@@ -12,6 +12,10 @@
 时 detail 必须指出具体缺哪项（围栏/status/取值/next_steps 分开报）。
 围栏方言仍是契约：必须 ```yaml——裸 ```/```json 等即使带标记行+status
 也拦（e2e 对抗基线 g12-non-yaml-fence 锁死，宽容止于三坑不越界）。
+2612111836 补一处同类坑（池 #2106）：任务书规范的机读块模板自带行尾注释
+（task-spec §2 的 status 行），照抄模板时 status 取值连注释一起被取走、误报
+「status 无法识别」。取值前按 YAML 的规矩剥掉行尾井号注释——只有前面隔着
+空白的 # 算注释起头，取值自己带的 # 不碰；真拦截照旧（无法识别的取值仍拦）。
 """
 import os
 import re
@@ -38,6 +42,15 @@ def _norm(raw: str) -> str:
     """取值归一：去装饰字符、小写、完成态同义词收编（done=complete）。"""
     s = raw.strip().strip("!！。.").lower()
     return "complete" if s in _FINISHED else s
+
+
+def _strip_eol_comment(raw: str) -> str:
+    """剥掉取值里的行尾井号注释（2612111836）。
+
+    模板写法是 `status: complete   # complete | blocked | continue`：井号前面
+    隔着空白才算注释起头（YAML 的规矩），所以 `a#b` 这种取值自己带的井号不碰。
+    """
+    return re.sub(r"\s+#.*$", "", raw).strip()
 
 
 def _has_next_steps(block: str) -> bool:
@@ -119,7 +132,7 @@ def check(params: dict, context: dict, agent: str) -> tuple:
 
     # 多候选（正文示例 yaml + 尾部真块）时优先 status 可识别的最后一个
     def _st(item):
-        return _norm(_STATUS_RE.search(item[0]).group(1))
+        return _norm(_strip_eol_comment(_STATUS_RE.search(item[0]).group(1)))
 
     recognized = [x for x in candidates if _st(x) in _UNFINISHED | {"complete"}]
     block, block_end = (recognized or candidates)[-1]
@@ -128,7 +141,7 @@ def check(params: dict, context: dict, agent: str) -> tuple:
         return False, (f"机读块不在尾部窗口（块结束 offset {block_end}，"
                        f"窗口起点 {len(text) - 3000}）——机读块必须在 report "
                        "尾部（防正文中部示例块误命中）")
-    raw = _STATUS_RE.search(block).group(1).strip()
+    raw = _strip_eol_comment(_STATUS_RE.search(block).group(1).strip())
     status = _norm(raw)
     if status not in _UNFINISHED | {"complete"}:
         return False, f"机读块 status 无法识别: {raw}（合法: {_VALID_HINT}）"

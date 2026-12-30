@@ -35,7 +35,7 @@ import sys
 from pathlib import Path
 
 from nexusos_gate.gate_engine import check as gate_check
-from nexusos_gate.gate_engine import _ensure_vault_root, _load_scenario
+from nexusos_gate.gate_engine import ScenarioConfigError, _ensure_vault_root, _load_scenario
 
 # FAIL 项修法速查（predone 增值层——仅提示，不改 done.yaml 规则语义）
 FIX_HINTS = {
@@ -54,6 +54,7 @@ FIX_HINTS = {
     "G13": "写 05-System/Agent/<你>/经验与坑.md 当日条目",
     "G14": "任务书尾部补「## 产出登记」wikilink 覆盖任务目录全部 .md；task.dispatched.*.md 副本行纯文本留痕即可",
     "G15": "nexus-wt done <task> 先合回 main 再回调",
+    "G21": "report 尾部机读块补 quadrant 键（KK/KU/UK/UU 四行各=实质项+证据指针）",
 }
 
 _TLDR_RE = re.compile(r"^\s*(?:>?\s*\**TL;DR\**\s*[:：]?\s*)(.+)$", re.M)
@@ -100,7 +101,11 @@ def build_context(args) -> tuple[dict, list]:
         raise SystemExit(f"predone: 任务目录不存在: {task_dir}")
 
     # vault_root：与引擎同源解析（context 显式 > env > 包位推导）
-    cfg = _load_scenario("done")
+    # 2612300105：场景 YAML 解析失败/顶层非映射按同一出口报清（不再 traceback 500）
+    try:
+        cfg = _load_scenario("done")
+    except (FileNotFoundError, ScenarioConfigError) as e:
+        raise SystemExit(f"predone: {e}")
     probe = {}
     err = _ensure_vault_root(cfg, probe)
     if err:

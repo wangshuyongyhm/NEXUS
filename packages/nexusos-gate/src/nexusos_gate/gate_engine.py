@@ -18,6 +18,7 @@ import hmac
 import importlib
 import importlib.metadata
 import json
+import logging
 import os
 import re
 import sys
@@ -263,6 +264,61 @@ def _load_check_plugins() -> dict:
     return plugins
 
 
+_PLUGIN_STEM_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+
+
+def _trace_lazy_load(check_type: str, path: Path, agent: str, context: dict) -> None:
+    """按需加载真的发生了一次，留一条痕：标准错误一行警告，再往总线事件流写一条 gate_load。
+
+    为什么：常驻进程当场从磁盘加载一个新插件文件，等于执行了一段启动时不在场的新代码；
+    不留痕，谁也说不清它是什么时候、从哪个文件进来的。只在加载成功的那一刻记一次，
+    之后复用表里的函数，不再重复记。写不进事件流不影响加载（与 gate_check 事件同款 fail-open）。
+    """
+    note = f"按需加载检查插件 {check_type}：{path}（pid {os.getpid()}）"
+    print(f"[gate_engine] WARNING: {note}", file=sys.stderr)
+    who = (_upgrade_agent_from_context(agent, context or {}) or (context or {}).get("agent")
+           or (context or {}).get("source") or (context or {}).get("caller") or "unknown")
+    try:
+        from nexusos_xdr import session_state as _ss
+        _ss.append_event(
+            agent=who,
+            event_type="gate_load",
+            detail=f"plugin={check_type} path={path} pid={os.getpid()} agent={who}",
+            target="gate:plugin-load",
+        )
+    except Exception as exc:
+        print(f"[gate_engine] WARNING: 按需加载事件未落流 {note}: {type(exc).__name__}: {exc}",
+              file=sys.stderr)
+        logging.getLogger(__name__).warning("按需加载事件未落流 %s: %s: %s", note, type(exc).__name__, exc)
+
+
+def _load_check_plugin(check_type: str, agent: str = "", context: dict = None) -> tuple:
+    """按需加载一个检查插件，返回 (check 函数, None) 或 (None, 加载不了的原因)。
+
+    为什么要有它：插件表 CHECK_PLUGINS 在进程导入时一次建好，场景定义却是每次调用现读。
+    常驻进程（消息总线）启动之后才合进来的插件不在表里，老写法一律当「未知检查类型」硬拦，
+    只能抢在它前面重启。这里在「表里没有」时按文件名当场加载并记进表，下一次调用直接复用。
+    磁盘上没有这个文件、或文件在但加载不了，仍交给调用方硬拦——拼错类型名的防线不变。
+    加载成功时留一条痕（_trace_lazy_load）；agent 与 context 只用来给这条痕归因。
+    """
+    if (not _PLUGIN_STEM_RE.fullmatch(check_type) or check_type.startswith("test_")
+            or check_type.endswith("_test")):
+        return None, "不是插件文件名"
+    path = CHECKS_DIR / f"{check_type}.py"
+    if not path.is_file():
+        return None, "插件文件不存在"
+    try:
+        mod = importlib.import_module(f"nexusos_gate.etc.gates._checks.{check_type}")
+    except Exception as e:
+        return None, _py_version_note(e) or f"{type(e).__name__}: {str(e)[:120]}"  # silent: 加载不了的原因交给调用方硬拦并写进说明
+    fn = getattr(mod, "check", None)
+    if not callable(fn):
+        return None, "插件未导出 check 函数"
+    CHECK_PLUGINS[check_type] = fn
+    _trace_lazy_load(check_type, path, agent, context)
+    return fn, None
+
+
 def _load_entry_point_checks() -> dict:
     """nexusos.gate.checks 插件协议（1959 单3，design §5）：entry_points 组注入。
 
@@ -321,7 +377,22 @@ def _load_user_checks_d() -> dict:
 # （内置权威——同键时目录扫描覆盖 entry_points，外部新名正常注入）。
 CHECK_PLUGINS = {**_load_entry_point_checks(), **_load_check_plugins()}
 # 用户 checks.d 场景追加项（$NEXUS_HOME/gate/checks.d/*.yaml）——按需懒读后缓存。
+class ScenarioConfigError(RuntimeError):
+    """场景 YAML 解析失败 / 顶层不是映射（2612300105，评估报告 P6）——
+    调用方按 scenario_known=False 结构下发，配置错不再 500。"""
+
+
 _USER_CHECKS_D_CACHE: dict = {}
+_USER_CHECKS_D_CACHE_MTIME: float = -2.0  # -2=未加载（任何实测 mtime 都会触发首次加载）
+
+
+def _checks_d_mtime() -> float:
+    """checks.d 声明文件的最大 mtime（目录没有/没有 yaml 文件返回 -1）。"""
+    d = _nxc.subpath("gate", "checks.d")
+    try:
+        return max((f.stat().st_mtime for f in d.glob("*.yaml")), default=-1.0)
+    except OSError:
+        return -1.0
 
 # 已下线场景（用户裁定 2026-11-24）。传入这些场景名时给明确的
 # 「已下线」说明，而不是「YAML 不存在」——调用方一眼看出是退役不是路径坏了。
@@ -338,16 +409,28 @@ def _load_scenario(scenario: str) -> dict:
 
     1959 单3：加载后追加用户 checks.d 声明式 items（$NEXUS_HOME/gate/
     checks.d/*.yaml 的 {scenario, items}）——不改内置 items，只增不改。
+    2612300105（评估报告 P6）：解析失败/顶层不是映射抛 ScenarioConfigError
+    （调用方按 scenario_known=False 结构下发，配置错不再 500）；
+    checks.d 缓存带 mtime 失效——声明文件改动后重读（修好的坏文件不再永不重试）。
     """
     yaml_path = GATES_DIR / f"{scenario}.yaml"
     if not yaml_path.exists():
         if scenario in RETIRED_SCENARIOS:
             raise FileNotFoundError(RETIRED_SCENARIOS[scenario])
         raise FileNotFoundError(f"场景 YAML 不存在: {yaml_path}")
-    with open(yaml_path, encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    if not _USER_CHECKS_D_CACHE:
+    try:
+        with open(yaml_path, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f)
+    except yaml.YAMLError as e:
+        raise ScenarioConfigError(f"场景 YAML 解析失败: {yaml_path}（{e}）") from e
+    if cfg is not None and not isinstance(cfg, dict):
+        raise ScenarioConfigError(f"场景 YAML 顶层不是映射: {yaml_path}（{type(cfg).__name__}）")
+    global _USER_CHECKS_D_CACHE_MTIME
+    current_mtime = _checks_d_mtime()
+    if not _USER_CHECKS_D_CACHE or current_mtime != _USER_CHECKS_D_CACHE_MTIME:
+        _USER_CHECKS_D_CACHE.clear()
         _USER_CHECKS_D_CACHE.update(_load_user_checks_d() or {"": []})
+        _USER_CHECKS_D_CACHE_MTIME = current_mtime
     extra_items = _USER_CHECKS_D_CACHE.get(scenario) or []
     if extra_items:
         cfg = dict(cfg or {})
@@ -373,19 +456,25 @@ def _validate_context(required: list, context: dict) -> list:
     return missing
 
 
-def _resolve_template(value: Any, context: dict) -> Any:
-    """递归解析 context 占位符({var})。支持 str/list/dict。
+_PLACEHOLDER_RE = re.compile(r"\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
-    衔接性修复(2026-07-29): except 补 ValueError。
-    原只接 KeyError/IndexError,但 str.format 遇到非法字段名(如 shell 的
-    ${VAR:-default} 被 format 当字段名 PROJECT_ROOT:-. 解析)会抛 ValueError,
-    导致整个 check 崩溃。补 ValueError 让它和 KeyError 一样静默返回原串。
+
+def _resolve_template(value: Any, context: dict) -> Any:
+    """递归解析 context 占位符：只替换名字正好是上下文里已有键的 {名字}，{{ 与 }} 还原成单个花括号。
+
+    为什么不再用 str.format：它要求整串里每个花括号都是合法的格式字段，碰到 shell 的 ${X:-.}
+    或正则的 {3} 就整串抛错；原先的错误处理又是原串返回，于是命令串里一个占位符都没替换，
+    门禁却照样显示通过（任务 2612041631）。现在别的花括号一律原样保留，上下文里没有的键也原样留着，
+    有没有替换、替换了什么都能逐条看见。属性访问、下标、格式说明符这类 str.format 的写法不再支持。
     """
     if isinstance(value, str):
-        try:
-            return value.format(**context)
-        except (KeyError, IndexError, ValueError):
-            return value
+        def _substitute(match):
+            if match.group(0) == "{{":
+                return "{"
+            if match.group(0) == "}}":
+                return "}"
+            return str(context.get(match.group(1), match.group(0)))
+        return _PLACEHOLDER_RE.sub(_substitute, value)
     elif isinstance(value, list):
         return [_resolve_template(v, context) for v in value]
     elif isinstance(value, dict):
@@ -551,10 +640,15 @@ def check(scenario: str, context: dict, agent: str = "") -> dict:
     """
     context = context or {}
     # 1. 加载场景
+    # 2612230106：显式场景信号 scenario_known——场景 YAML 存在 True / 不存在（含退役）False；
+    # failures 结构照旧（向后兼容，只新增键）。HTTP 端点据此按结构判 422，不再依赖 failure 文案
+    # （文案一演进，端点会静默退化成 200——主控审读点名的脆弱面）。
+    scenario_known = False
     try:
         cfg = _load_scenario(scenario)
-    except FileNotFoundError as e:
-        return {"passed": False, "failures": [{"detail": str(e)}],
+        scenario_known = True
+    except (FileNotFoundError, ScenarioConfigError) as e:
+        return {"passed": False, "scenario_known": False, "failures": [{"detail": str(e)}],
                 "hard_fails": [{"detail": str(e)}], "warns": []}
 
     # 2. Task696 自 format:vault_root 自动解析注入(调用方契约下沉到引擎,
@@ -563,18 +657,34 @@ def check(scenario: str, context: dict, agent: str = "") -> dict:
     if vr_err:
         vr_item = {"id": "VR", "name": "vault_root 自解析", "status": "fail",
                    "severity": "REJECT", "detail": vr_err}
-        return {"passed": False, "failures": [vr_item],
+        return {"passed": False, "scenario_known": True, "failures": [vr_item],
                 "hard_fails": [vr_item], "warns": []}
 
     # 2.5 池 #613: 路径类 context 键入口统一绝对化（全部检查项收到的都是绝对路径，
     #     不在各 check 里各自打补丁）；诊断记录随结果下发供 rc 明细引用。
     path_diagnostics = _normalize_path_context(context)
 
+    # 2.8 任务 2612120133：调用方名只在关键字参数里时，并进 context 的一份浅拷贝。
+    #     场景配置把 agent 列为必填（事件归因用），而文档写明的调法是 agent=关键字参数——
+    #     只校验 context 会把这种调法拦在必填项上（总线内这道门禁因此从未真过，MEM#141692）。
+    #     只补必填项校验这一处，四条边界：
+    #       落在浅拷贝上，不改调用方传进来的字典；
+    #       context 里已有 agent（哪怕空串）不覆盖，值是 None 才算没有；
+    #       关键字参数为空、只有空白、或是兜底标记 "cli" 时不并入——行为与从前逐字相同
+    #        （兜底标记不是调用方名，与 _upgrade_agent_from_context 对它的处理同口径）；
+    #       不改变事件归因的优先次：本函数末尾的归因解析照旧先看关键字参数，再看 context.agent。
+    _kw_agent = str(agent or "").strip()
+    if _kw_agent and _kw_agent != CLI_FALLBACK_AGENT and context.get("agent") is None:
+        context = {**context, "agent": _kw_agent}
+
     # 3. 校验 required_context
     missing = _validate_context(cfg.get("required_context", []), context)
     if missing:
         msg = f"缺 context 字段: {missing}"
-        return {"passed": False, "failures": [{"detail": msg}],
+        # 2612230106：missing_context=缺失字段名列表（新增结构信号，向后兼容）——端点据此结构判 422，
+        # 不再靠「缺 context 字段」前缀；failures 文案照旧
+        return {"passed": False, "scenario_known": True, "missing_context": list(missing),
+                "failures": [{"detail": msg}],
                 "hard_fails": [{"detail": msg}], "warns": []}
 
     # 4. 逐项检查
@@ -636,10 +746,16 @@ def check(scenario: str, context: dict, agent: str = "") -> dict:
 
         check_fn = CHECK_PLUGINS.get(check_type)
         if check_fn is None:
+            check_fn, load_error = _load_check_plugin(check_type, agent, context)
+        if check_fn is None:
+            not_found = load_error in ("不是插件文件名", "插件文件不存在")
             results.append({
                 "id": item_id, "name": item_name, "status": "fail",
                 "severity": "REJECT",  # 未知检查类型 = 硬拦(防配置错)
-                "detail": f"未知检查类型: {check_type}(插件 {_checks_dir_rel()}/{check_type}.py 未加载)"
+                "detail": (
+                    f"未知检查类型: {check_type}(插件 {_checks_dir_rel()}/{check_type}.py 未加载)"
+                    if not_found else
+                    f"检查类型 {check_type} 的插件文件在，但加载不了，已硬拦：{load_error}")
             })
             continue
 
@@ -668,6 +784,7 @@ def check(scenario: str, context: dict, agent: str = "") -> dict:
     manual = [r for r in results if r["status"] == "manual"]
     result = {
         "passed": len(hard_fails) == 0,
+        "scenario_known": scenario_known,   # 2612230106：走到这里场景一定存在（True）；与早返回点同键同义
         "failures": results,
         "hard_fails": hard_fails,
         "warns": warns,
@@ -682,11 +799,13 @@ def check(scenario: str, context: dict, agent: str = "") -> dict:
         _attach_path_diagnostics(result, path_diagnostics)
     # Task1879-B（池#352 用户裁定）: persist 场景 WARN 产生即入池 + pass 自动销账。
     # 先只 persist 域（任务书禁止过度泛化到其他场景）。fail-open：台账失败不影响 gate 结果。
+    # 2026-12-20 用户裁定（任务 2612181206）：默认改成 WARN 项只记事件流、不入池——sync() 的
+    # registered/closed 这时恒为 0，所以也看 events_emitted：发了事件就把这份读数挂进结果。
     if scenario == "persist":
         try:
             from nexusos_gate import persist_pool_ledger as _ppl
             _ledger = _ppl.sync(context, result, agent=agent or context.get("agent", ""))
-            if _ledger.get("registered") or _ledger.get("closed"):
+            if _ledger.get("registered") or _ledger.get("closed") or _ledger.get("events_emitted"):
                 result["pool_ledger"] = _ledger
         except Exception as _ple:
             print(f"[gate_engine] WARNING: persist 池台账同步失败（不阻断 gate 结果）: "

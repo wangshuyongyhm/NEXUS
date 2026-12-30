@@ -14,6 +14,8 @@
     try:    import _workspace_root
     except ImportError: from . import _workspace_root
 """
+from __future__ import annotations
+
 import os
 from pathlib import Path
 

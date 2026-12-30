@@ -9,6 +9,8 @@ gate_engine severity 静态限制说明：
   本插件 severity 设 REJECT，但只在 L2 缺要求时返回 fail。
   L0/L1 永远 pass（降级/默认行为不在此插件强制，由其他 G 项自然检查）。
 """
+from __future__ import annotations
+
 import os
 import re
 from pathlib import Path

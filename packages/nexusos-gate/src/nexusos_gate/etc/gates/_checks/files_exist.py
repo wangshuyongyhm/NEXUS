@@ -9,7 +9,11 @@ file_exists.py 只支持单 path/glob,不支持数组遍历,故新增此插件�
   3. Vault 根解析失败 → report 机读块 repo_root 字段解析（Task898 契约: 产出在
      Vault 外独立 git 工程（如量化 bot/中枢仓）的任务, report.md 机读块声明
      `repo_root: /绝对路径`, files 相对路径按该仓库根二次解析, detail 注
-     external-repo）。仍不存在 = 真幽灵, REJECT 语义不动（陷阱1: 不降级）。
+     external-repo）。
+  4. 还不中 → 任务目录（2612111836）：context 里带 task_path（任务书文件或任务
+     目录）时，相对路径按「任务目录 + 相对路径」再试一次。执行者把产出写成任务
+     目录相对路径（output/files/…）时，以前三级全不中、整批报不存在
+     （2612072072 实证 50/50）。仍不存在 = 真幽灵, REJECT 语义不动（陷阱1: 不降级）。
 
 候选重试序（2611111773 注解剥离 + 2611172040 补完，池 #858 / MEM#116284）：
   每条 files 条目按「原始串 → 去首尾空白 → 剥尾部单括号对注解 → 两者叠加」逐个
@@ -94,6 +98,21 @@ def _repo_roots_from_context(context: dict) -> list:
     return roots
 
 
+def _task_dirs_from_context(context: dict) -> list:
+    """任务目录候选（2612111836）：context 的 task_path（任务书文件或任务目录）
+    与 task_dir，各推成目录；拿不到或目录不在就返回空表（行为回到从前）。"""
+    out = []
+    for key in ("task_path", "task_dir"):
+        val = context.get(key)
+        if not isinstance(val, str) or not val.strip():
+            continue
+        p = Path(val.strip()).expanduser()
+        cand = p if p.is_dir() else p.parent.parent
+        if cand.is_dir() and cand not in out:
+            out.append(cand)
+    return out
+
+
 def check(params: dict, context: dict, agent: str) -> tuple:
     """
     params:
@@ -101,7 +120,8 @@ def check(params: dict, context: dict, agent: str) -> tuple:
       min_len: 最小文件数(默认 1,确保非空)
       allow_missing: 允许的缺失数(默认 0,全部必须存在)
     返回: (passed, detail)
-    detail 含 missing 列表便于排查; external-repo 命中数注明（Task898）
+    detail 含 missing 列表便于排查; external-repo 命中数注明（Task898）；
+    按任务目录解析命中的条数也注明（2612111836）
     """
     jsonpath = params.get("jsonpath", "files")
     min_len = params.get("min_len", 1)
@@ -116,6 +136,8 @@ def check(params: dict, context: dict, agent: str) -> tuple:
         return False, f"'{jsonpath}' 文件数 {len(value)} < {min_len}"
     # 2. 逐个验证存在性(核心:防幽灵路径; Task898 三级解析 + 2611111773 注解剥离)
     repo_roots = None   # 惰性提取（首个外部相对路径触发才读 report）
+    task_dirs = None    # 惰性提取（2612111836：首个 Vault 根不中的相对路径才推）
+    taskdir_hits = 0    # 2612111836：按「任务目录 + 相对路径」才命中的条目数
     missing = []
     missing_candidates = []   # B1b/陷阱3：每个幽灵条目试过的候选序（fail 明细必须列全）
     external_hits = 0
@@ -131,6 +153,7 @@ def check(params: dict, context: dict, agent: str) -> tuple:
         hit = False
         hit_annotated = False
         hit_external = False
+        hit_taskdir = False
         for cand in candidates:
             p = _resolve_path(cand)
             if p.exists():
@@ -140,6 +163,15 @@ def check(params: dict, context: dict, agent: str) -> tuple:
             # Vault 根解析失败（仅相对路径可能走到这——绝对路径不存在就是真幽灵）
             # → Task898: report 机读块 repo_root 二次解析
             if not os.path.isabs(cand) and not cand.startswith("~"):
+                # 2612111836：Vault 根不中 → 任务目录 + 相对路径（执行者常把产出写成
+                # output/files/… 这种任务目录相对路径）。每个候选串都试，剥离不缩小解析域。
+                if task_dirs is None:
+                    task_dirs = _task_dirs_from_context(context)
+                if next((d for d in task_dirs if (d / cand).exists()), None):
+                    hit = True
+                    hit_annotated = (cand != fpath)
+                    hit_taskdir = True
+                    break
                 if repo_roots is None:
                     repo_roots = _repo_roots_from_context(context)
                 if next((r for r in repo_roots
@@ -153,6 +185,8 @@ def check(params: dict, context: dict, agent: str) -> tuple:
                 annotation_hits += 1
             if hit_external:
                 external_hits += 1
+            if hit_taskdir:
+                taskdir_hits += 1
             continue
         missing.append(fpath)
         missing_candidates.append({"input": fpath, "candidates": candidates})
@@ -162,11 +196,15 @@ def check(params: dict, context: dict, agent: str) -> tuple:
         # B1b/陷阱3：只报原串会让排障者以为文件真缺——必须列出每个条目的候选序
         tried = "；".join(
             f"{entry['input']} 试过 {entry['candidates']}" for entry in missing_candidates[:5])
-        return False, f"{len(missing)}/{len(value)} 文件不存在: {preview}{suffix}（候选重试序: {tried}）"
+        return False, (f"{len(missing)}/{len(value)} 文件不存在: {preview}{suffix}"
+                       f"（候选重试序: {tried}；解析基准依次试过: Vault 根、任务目录、"
+                       f"report 机读块 repo_root）")
     if missing:
         return True, f"通过({len(missing)} 个缺失在 allow_missing={allow_missing} 内)"
-    if external_hits or annotation_hits:
+    if external_hits or annotation_hits or taskdir_hits:
         parts = []
+        if taskdir_hits:
+            parts.append(f"{taskdir_hits} 个按任务目录解析（任务目录相对路径，2612111836）")
         if annotation_hits:
             parts.append(f"{annotation_hits} 个经候选变形命中（去首尾空白/剥尾部注解）")
         if external_hits:

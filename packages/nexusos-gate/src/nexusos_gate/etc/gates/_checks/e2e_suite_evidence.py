@@ -11,7 +11,10 @@ report/产出中的 e2e-suite 运行证据。
   2. 任务书（input/task.md 或 dispatched 副本）含 read_only_markers 任一
      且 files[] 未命中系统路径 → 只读复测单，豁免
   3. 任务书含 worktree 契约段 且 正文含 task_md_system_markers → 系统改动单
-     （文件列表未列施工路径时的兜底信号）
+     （文件列表未列施工路径时的兜底信号）。2612111836：字样所在的小句如果是
+     否定语境（不适用、无需、非 NEXUS 系统这类）不计入——「e2e-suite：不适用
+     （目标非 NEXUS 系统文件）」这种声明不再把个人脚本单判成系统改动单
+     （2612082023 实证，池 #2287）；小句里没有否定词的系统字样照旧算数
   4. 其余 → 豁免（纯文档/纯数据单不拦，任务书陷阱1）
 
 证据链（系统改动单时）：
@@ -24,6 +27,8 @@ report/产出中的 e2e-suite 运行证据。
 
 severity 起步 WARN（done.yaml 注册处控制）——本插件只返回事实。
 """
+from __future__ import annotations   # 3.9 兼容：PEP604 联合类型注解不在定义时求值（任务 2612181225，零逻辑变化）
+
 import os
 import re
 from pathlib import Path
@@ -37,6 +42,15 @@ except ImportError:
     from . import _vaultlink
 
 _WORKTREE_RE = re.compile(r"worktree\s*契约", re.IGNORECASE)
+# 2612111836：否定语境的提示词，分两类（怎么用见 _counting_marker_lines）。
+# 头一类是明白话：这个小段自己就说了「不适用 / 无需 / 非系统」。
+_NEG_STRONG_RE = re.compile(
+    r"不适用|无需|不涉及|不算|零改动|非\s*NEXUS|非系统|非\s*nexus", re.IGNORECASE)
+# 后一类是「不动手」的动词（不动 / 不碰 / 不改 / 不建 / 不是）：只有它管着后面的系统字样
+# （「不动 nexus-monitor」）才算否定；字样在它前面（「…新增字段——只增不改」）不管。
+_NEG_VERB_RE = re.compile(r"不动|不碰|不改|不建|不是")
+_CLAUSE_SPLIT_RE = re.compile(r"[，。；,;]")
+_DASH_SPLIT_RE = re.compile("——|—")
 _YAML_BLOCK_RE = re.compile(r"```yaml(.*?)```", re.DOTALL)
 _RUNSUITE_RE = re.compile(r"run-suite\.sh[^`\n]{0,80}(--quick|--stress|全绿|passed|✅)|e2e[_-]suite[:：]\s*(pass|true|全绿)", re.IGNORECASE)
 
@@ -107,6 +121,42 @@ def _read_task_md(task_dir: Path) -> str:
     return ""
 
 
+def _counting_marker_lines(task_md: str, markers) -> list:
+    """任务书里「算数的」系统字样行（2612111836）。
+
+    逐行、逐小句看（小句用逗号、分号、句号切，破折号再切一刀——破折号后面是另一句话）：
+    小段里含系统字样，又没有否定语境的提示词，才算数。两种否定各管各的：
+      - 明白话（不适用、无需、非系统……）出现在系统字样所在的那个小段里，这个段就不算；
+      - 「不动手」的动词要管得着这个字样才算——动词在字样前面、且在同一个段里
+        （「不动 nexus-monitor」算否定；「……新增字段——只增不改」里的「不改」管的是
+        别的东西，字样照算）。
+    这样两头都照顾到：「e2e-suite：不适用（目标非 NEXUS 系统文件）」整句是否定，不算；
+    「改 pypi/nexusos-gate 的 done.yaml，不动引擎本体」前半句是真改动，照算。
+    """
+    out = []
+    for line in task_md.split("\n"):
+        if not any(m in line for m in markers):
+            continue
+        counted = False
+        for clause in _CLAUSE_SPLIT_RE.split(line):
+            for seg in _DASH_SPLIT_RE.split(clause):
+                present = [m for m in markers if m in seg]
+                if not present:
+                    continue
+                if _NEG_STRONG_RE.search(seg):
+                    continue
+                verb = _NEG_VERB_RE.search(seg)
+                first_marker = min(seg.find(m) for m in present)
+                if verb and verb.start() < first_marker:
+                    continue
+                out.append(line.strip())
+                counted = True
+                break
+            if counted:
+                break
+    return out
+
+
 def check(params: dict, context: dict, agent: str) -> tuple:
     cfg = _load_cfg(context)
     sys_pats = cfg.get("system_path_patterns", [])
@@ -140,7 +190,7 @@ def check(params: dict, context: dict, agent: str) -> tuple:
         if task_md and any(m in task_md for m in ro_markers):
             return True, "非系统改动单（任务书明示只读复测/零改动，G18 豁免）"
         # --- 判定 3：worktree 契约 + 任务书系统路径字样兜底 ---
-        if task_md and _WORKTREE_RE.search(task_md) and any(m in task_md for m in md_markers):
+        if task_md and _WORKTREE_RE.search(task_md) and _counting_marker_lines(task_md, md_markers):
             reason = "任务书含 worktree 契约+系统路径字样（files 未列施工路径的兜底信号）"
         else:
             # --- 判定 4：豁免 ---

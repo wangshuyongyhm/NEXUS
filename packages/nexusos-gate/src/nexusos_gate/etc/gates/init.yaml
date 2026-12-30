@@ -150,3 +150,42 @@ items:
     severity: REJECT
     check:
       type: external_disk_ready
+
+  # I10: 多开实例在途单归属确认(软)——init 时列出该实例名下「可能还需要有人接收」的单(任务 2612082071)
+  # 背景: 同一款错在 zcode2 新窗口初始化时犯了两次(MEM#140868、MEM#119303)——上个窗口留下的在途单
+  # 被预设成「由自己接收」, 而用户早已指定主实例接收。教训写在知识库里也照犯, 所以改成机器每次初始化列一遍。
+  # 口径: ①非终态(PENDING/RUNNING, 取数走 task_state.list_active)按派单方 caller 等于本实例过滤;
+  #      ②台账已判超时或失败(TIMEOUT/FAILED)且结束时间在近 48 小时内(台账终态不等于执行者已停);
+  #      DONE 未签收不在这里重复列——dispatch 场景 D9 与 persist 场景 P17(done_ack)已经覆盖。
+  # severity=WARN 非 REJECT 的原因: 机器手里没有「用户已确认」的凭据, 硬拦没有解除条件,
+  # 会把名下有在途单的多开实例的初始化永久拦死; 加标记文件等于为过检查而加人工标记。
+  # 本项只提醒、不改任何任务状态; 接收人只认用户指定。名单与窗口都写在本项参数里, 不从别处推导。
+  # 超时或失败的单如果之后迟到 done 并入, 状态会变成 DONE, 就不在本项口径内(归 D9/P17)。
+  - id: I10
+    name: 多开实例在途单归属确认
+    auto: true
+    severity: WARN
+    check:
+      type: inflight_owner_confirm
+      multi_instance_agents:
+        - zcode2
+        - zcode3
+      terminal_window_hours: 48
+      max_list: 8
+      read_timeout_seconds: 5
+
+  # I11: 守卫胶水对照表覆盖(硬)——各家客户端的守卫胶水里,对照表要认得这家客户端现行的编辑工具名(任务 2612181235)
+  # 背景: AtomCode 的编辑工具改叫 edit_file/write_file 之后,适配器对照表里没有这两个名字,编辑写受保护文件
+  #       二十天不过守卫(MEM#149844)。普查表会过期,所以每次 init 按「挂载点 → 胶水 → 胶水自己的对照表」现读一遍。
+  # 口径: 对照表缺现行的工具名 = FAIL(rc=1);没装/没挂守卫/检查自己跑不动 = SKIP(放行,拿不准不拦);
+  #       直调守卫的客户端(钩子命令就是守卫本体)没有对照表,报 OK。
+  #       期望的工具名与出处写在检查脚本里,来自真实会话实测;客户端改名后要把新名字补进去,检查才认得。
+  - id: I11
+    name: 守卫胶水对照表覆盖
+    auto: true
+    severity: REJECT
+    check:
+      type: command
+      cmd: 'python3 "{vault_root}/05-System/自动化脚本/pypi/nexusos-xdr/src/nexusos_xdr/hooks/clients/alias_coverage.py"'
+      expect_rc: 0
+      timeout: 60

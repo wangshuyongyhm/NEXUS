@@ -25,10 +25,12 @@ def check(params: dict, context: dict, agent: str) -> tuple:
             timeout=timeout, cwd=cwd,
         )
         passed = r.returncode == expect_rc
-        # 截取 stderr 前 200 字符(诊断用)
         err_snippet = (r.stderr or "").strip()[:200]
+        # 通过时把命令自己打印的最后一句话带进说明：只有 rc=0 时，看不出它是真查过还是跳过
+        out_lines = [line.strip() for line in (r.stdout or "").splitlines() if line.strip()]
+        note = out_lines[-1][:120] if out_lines else ""
         if passed:
-            return True, f"rc={r.returncode}(期望 {expect_rc})"
+            return True, f"rc={r.returncode}(期望 {expect_rc})" + (f" | {note}" if note else "")
         else:
             detail = f"rc={r.returncode}(期望 {expect_rc})"
             if err_snippet:

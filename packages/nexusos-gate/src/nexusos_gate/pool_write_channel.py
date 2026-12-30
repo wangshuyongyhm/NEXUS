@@ -127,6 +127,15 @@ class PoolWriteConflict(RuntimeError):
     """池写锁超时或写后校验失败——调用方 fail-open 处置，不静默等待。"""
 
 
+class PoolReplaceShrink(PoolWriteConflict):
+    """全量替换缩水被拒（任务 2612120135，池 #2486）——新内容不足旧行数的十分之一。
+
+    是 PoolWriteConflict 的子类：把冲突当一个整体处理（fail-open、不静默等待）的
+    既有调用方一行都不用改；只有想单独处置这类拒绝的调用方才需要认这个子类。
+    抛出时池一个字节都没动、没有留底、没有写痕。
+    """
+
+
 @contextmanager
 def pool_write_lock(pool: Path, timeout_s: float = LOCK_TIMEOUT_S):
     """拿池写锁（mkdir 自旋，同 pool-safe-write.sh）。
@@ -156,6 +165,51 @@ def _line_count(text: str) -> int:
     return text.count("\n")
 
 
+# 2612120135：全量替换缩水闸（池 #2486）——两条写池通道（本单元与 pool-safe-write.sh）共用下面三个阈值
+SHRINK_GUARD_MIN_OLD_LINES = 20    # 旧行数不足这个数不设防：小文件看不出缩水（测试假池也多为小文件）
+SHRINK_RATIO_DENOM = 10            # 新行数 × 10 < 旧行数 即算缩水（归档清扫一次移走约一成属正常业务，不误拦）
+SHRINK_REASON_MIN_CHARS = 20       # 放行理由去首尾空白后至少这么多个字，且要写明授权来源；不够长视同没给
+
+
+def replace_is_shrink(old_lines: int, new_lines: int) -> bool:
+    """全量替换算不算缩水：旧行数达到下限，且 新行数 × 10 < 旧行数。"""
+    return old_lines >= SHRINK_GUARD_MIN_OLD_LINES and new_lines * SHRINK_RATIO_DENOM < old_lines
+
+
+def replace_shrink_refusal(old_lines: int, new_lines: int, allow_shrink: str = "") -> str:
+    """缩水闸的裁决：返回空串表示放行，否则返回拒绝理由（两条通道都原样报出）。
+
+    算缩水且没有够长的理由才拒绝。理由去首尾空白后不足 SHRINK_REASON_MIN_CHARS 个字视同没给。
+    不算缩水时理由给不给都放行（理由只在真缩水时才有意义）。
+    """
+    if not replace_is_shrink(old_lines, new_lines):
+        return ""
+    reason = (allow_shrink or "").strip()
+    if len(reason) >= SHRINK_REASON_MIN_CHARS:
+        return ""
+    given = f"（给出的理由只有 {len(reason)} 个字，不足 {SHRINK_REASON_MIN_CHARS} 个）" if reason else ""
+    return (
+        f"全量替换被拒：新内容 {new_lines} 行不足旧池 {old_lines} 行的十分之一"
+        f"（旧行数达到 {SHRINK_GUARD_MIN_OLD_LINES} 且 新行数×{SHRINK_RATIO_DENOM} < 旧行数 即算缩水）"
+        f"{given}——像是把一行内容误交给了全量替换。要改一行请做行级编辑；"
+        f"确要整文件替换请显式放行并写明授权来源：命令行加 --allow-shrink「<理由>」，"
+        f"Python 通道传 allow_shrink「<理由>」，理由至少 {SHRINK_REASON_MIN_CHARS} 个字"
+    )
+
+
+def shrink_trace_note(old_lines: int, new_lines: int, allow_shrink: str = "") -> str:
+    """放行理由真用上了的时候，写痕行尾要多的那一项；用不上返回空串。
+
+    理由里的空白折成下划线、圆括号换成全角，让这一项在写痕行里仍是一个整体；
+    既有字段的顺序不动，读者（P19、池台账）只认前面的字段与当日日期前缀。
+    """
+    reason = (allow_shrink or "").strip()
+    if not replace_is_shrink(old_lines, new_lines) or len(reason) < SHRINK_REASON_MIN_CHARS:
+        return ""
+    flat = "_".join(reason.split()).replace("(", "（").replace(")", "）")
+    return f"shrink=allowed({flat})"
+
+
 def _append_trace(op: str, pool: Path, old: int, new: int, back: int, extra: str = ""):
     """写痕落 ~/.pool-write.log——P19 靠「当日日期前缀」对账，格式须与 shell 封装一致。
 
@@ -166,7 +220,8 @@ def _append_trace(op: str, pool: Path, old: int, new: int, back: int, extra: str
         f.write(f"{ts} {op} {pool} old={old} new={new} back={back}{(' ' + extra) if extra else ''}\n")
 
 
-def commit_write(pool: Path, content: str, op: str, source: str = "python"):
+def commit_write(pool: Path, content: str, op: str, source: str = "python",
+                 allow_shrink: str = ""):
     """在已持锁窗口内落盘 + 行数校验 + 写痕（op: append|replace）。
 
     append=行级追加（禁全文重写——池 #124 前科）；replace=同目录临时文件 +
@@ -176,26 +231,39 @@ def commit_write(pool: Path, content: str, op: str, source: str = "python"):
     2611230964：replace 在换入前先调 archive_pool_before_replace 留底；
     留底失败 → 抛 PoolWriteConflict，池一个字节都不动（source 只进留底文件名，
     调用方签名不变：persist_pool_ledger / p02_hardblock 仍按 3 参数调）。
+
+    2612120135：replace 在留底之前先过缩水闸——新内容不足旧行数的十分之一
+    抛 PoolReplaceShrink（PoolWriteConflict 的子类）：不留底、不写临时文件、
+    池一个字节都不动、不写痕。显式带够长的理由（allow_shrink）才放行，放行时
+    写痕行尾多记一项。allow_shrink 是带默认值的关键字参数：既有调用方（三四个
+    参数地调）一行都不用改。append 是行级增量，不过这道闸。
     """
     if op not in ("append", "replace"):
         raise ValueError(f"op 必须是 append|replace，得到 {op}")
     old_text = pool.read_text(encoding="utf-8") if pool.exists() else ""
+    old_n, new_n = _line_count(old_text), _line_count(content)
     hist_name = ""
+    shrink_note = ""
     if op == "append":
         with open(pool, "a", encoding="utf-8") as f:
             f.write(content)
     else:
+        refusal = replace_shrink_refusal(old_n, new_n, allow_shrink)
+        if refusal:
+            raise PoolReplaceShrink(f"{refusal}（{pool}）")
+        shrink_note = shrink_trace_note(old_n, new_n, allow_shrink)
         _hist_960 = archive_pool_before_replace(pool, source=source)
         hist_name = _hist_960.name if _hist_960 else ""
         fd, tmp = tempfile.mkstemp(dir=str(pool.parent), prefix=".pool-write.", suffix=".tmp")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
         os.replace(tmp, pool)
-    old_n, new_n = _line_count(old_text), _line_count(content)
     back = _line_count(pool.read_text(encoding="utf-8"))
     expect = old_n + new_n if op == "append" else new_n
     if back != expect:
         raise PoolWriteConflict(f"写后行数 {back} != 预期 {expect}（{op} {pool}）")
     _append_trace(op, pool, old_n, new_n, back,
-                  extra=(f"hist={hist_name}" if hist_name else
-                         ("hist=skipped" if op == "replace" else "")))
+                  extra=" ".join(x for x in (
+                      f"hist={hist_name}" if hist_name else
+                      ("hist=skipped" if op == "replace" else ""),
+                      shrink_note) if x))

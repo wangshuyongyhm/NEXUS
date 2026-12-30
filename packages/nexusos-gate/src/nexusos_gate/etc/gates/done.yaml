@@ -20,7 +20,7 @@ exemptions:
   - id: shadow-tasks
     match:
       task_id_glob: "xdr-*-shadow-*"
-    skip_items: [G1, G3, G4, G7, G12]
+    skip_items: [G1, G3, G4, G7, G12, G21]
     mark: "exempt=shadow"
 items:
   # G1: files[] 非空且每个文件真实存在(硬)——规则4 外部证据
@@ -136,10 +136,14 @@ items:
   # G11: 产出零新断链(Task592 防断链环,done 时修成本最低)——output/+input/ 的
   # .md 内 [[链接]] 全部可解析(路径/basename 双解析);代码块内 [[ 是数据不误报
   # (剥离 ``` 围栏)。task.dispatched.* 自动生成副本豁免。
+  # 2026-12-11 用户裁定降为提醒（会话 2612102139 第九章第 5 条，任务 2612111836）：主控当场统计
+  #   12-04 至 12-10 的 204 张真实任务，交卷门禁 52 个硬拦码里文书与回填类占 43 个
+  #   （G14 18、G10 16、G12 4、G11 4、G2 1），被拦的 41 张有 40 张最后照常签收。
+  #   检查保留、只不再硬拦（这一项占 4 个）；经验回填 G10 按用户的选择继续硬拦。
   - id: G11
     name: 产出零新断链
     auto: true
-    severity: REJECT
+    severity: WARN
     check:
       type: no_new_broken_links
 
@@ -148,10 +152,14 @@ items:
   # Task1993 WARN 升 REJECT：池 #574 C⑦ 三连实证（1986/1989/1990 连续三单
   # 缺机读块，均主控代补——WARN 不疼=没人修，C 家族"提醒型规则对写规则
   # 的人自己也无效"的活证）。存量旧 report 不追溯（gate 只查当次）。
+  # 2026-12-11 用户裁定降为提醒（会话 2612102139 第九章第 5 条，任务 2612111836）：主控当场统计
+  #   12-04 至 12-10 的 204 张真实任务，交卷门禁 52 个硬拦码里文书与回填类占 43 个
+  #   （G14 18、G10 16、G12 4、G11 4、G2 1），被拦的 41 张有 40 张最后照常签收。
+  #   检查保留、只不再硬拦（这一项占 4 个；Task1993 的 WARN 升 REJECT 至此改回 WARN）；经验回填 G10 按用户的选择继续硬拦。
   - id: G12
     name: report 机读状态块
     auto: true
-    severity: REJECT
+    severity: WARN
     check:
       type: report_schema
       path: "{task_path_report}"
@@ -185,10 +193,14 @@ items:
   # + 0917 纯文本补丁(1409 统一)：task.dispatched.*.md 副本行纯文本留痕即合规、
   # 无需 wikilink——副本 done 后被 dispatchd 吞噬(池#102 11 例)，wikilink 必成死链，
   # 扫描列表侧豁免(镜像 G11 源侧先例，MEM#73346 修法 A)。
+  # 2026-12-11 用户裁定降为提醒（会话 2612102139 第九章第 5 条，任务 2612111836）：主控当场统计
+  #   12-04 至 12-10 的 204 张真实任务，交卷门禁 52 个硬拦码里文书与回填类占 43 个
+  #   （G14 18、G10 16、G12 4、G11 4、G2 1），被拦的 41 张有 40 张最后照常签收。
+  #   检查保留、只不再硬拦（这一项占 18 个，是硬拦码里最多的一个）；经验回填 G10 按用户的选择继续硬拦。
   - id: G14
     name: 任务子图连通
     auto: true
-    severity: REJECT
+    severity: WARN
     check:
       type: task_subgraph_connected
 
@@ -210,6 +222,10 @@ items:
   # e2e_suite: pass / 正文 run-suite 痕迹 / output/files *e2e* 日志。
   # 套件不存在(Task1535 过渡期)→ WARN 注明;只读复测单(任务书明示)豁免。
   # 2026-10-14 升 REJECT：39 次命中误报 0、20 天稳定（核对 MEM#96201）。
+  # 2026-12-11（任务 2612111836）：任务书字样判定认否定语境之后，拿 task/ 下 2515 份历史任务书
+  #   重放了一遍——判为系统改动单的 274 → 269，新豁免 5 份逐份看过都不是系统改动单
+  #   （「不动 nexus-monitor」「不碰 pypi/nexusos-xdr」「e2e 不适用（非 NEXUS 系统改动单）」这类）；
+  #   明细在该任务 output/files/calibration-g18.out。重放用的 files[] 是报告 evidence 路径的替身。
   - id: G18
     name: 系统改动 e2e 复测证据
     auto: true
@@ -241,3 +257,15 @@ items:
     severity: REJECT
     check:
       type: relocate_pointer_solid
+
+  # G21: report 机读块 quadrant 键(用户指令⑪ 2026-12-21,任务 2612181215 四象限回收闭环)——
+  #   KK/KU/UK/UU 四行各=实质项+证据指针;缺键/缺行/占位=WARN(提醒不硬拦,防凑数;
+  #   处置在主控验收:dispatch-orchestrator §5 逐条三分处置 核销/挂池/转化)。
+  #   机读块本身缺位或不合法交 G12 报,本项跳过(两项不重复拦)。
+  - id: G21
+    name: report 机读块 quadrant 键
+    auto: true
+    severity: WARN
+    check:
+      type: quadrant
+      path: "{task_path_report}"

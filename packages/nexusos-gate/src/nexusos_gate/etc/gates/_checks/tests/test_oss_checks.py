@@ -102,14 +102,18 @@ def test_e2e_suite_evidence_cfg_from_home(monkeypatch, tmp_path):
 
 
 def test_persist_pool_ledger_missing_script_warn_skips(monkeypatch, tmp_path):
-    """vault 在但取号脚本缺 → WARN skip（sync/check 同口径 fail-open）。"""
+    """vault 在但取号脚本缺：check 照旧 WARN skip；旧路径的 sync 也 WARN skip（同口径 fail-open）。
+    现行口径（任务 2612181206，只记事件流不入池）不取号，缺脚本不影响留痕——不再报 skip。"""
     monkeypatch.setenv("NEXUS_VAULT_ROOT", str(tmp_path))
     monkeypatch.delenv("NEXUS_POOL_NEXT_ID_SCRIPT", raising=False)
     from nexusos_gate import persist_pool_ledger as ppl
     ret = ppl.check({}, {"vault_root": str(tmp_path)}, "t")
     assert len(ret) == 3 and ret[2] == "WARN"
     sync = ppl.sync({"vault_root": str(tmp_path)}, {"failures": []}, agent="t")
-    assert sync.get("skip")
+    assert not sync.get("skip") and sync["registered"] == 0 and sync["events_emitted"] == 0
+    monkeypatch.setattr(ppl, "POOL_WRITE_ENABLED", True)
+    legacy = ppl.sync({"vault_root": str(tmp_path)}, {"failures": []}, agent="t")
+    assert legacy.get("skip")
 
 
 def test_codegraph_wrapper_clean_env_fail_open(monkeypatch, tmp_path):

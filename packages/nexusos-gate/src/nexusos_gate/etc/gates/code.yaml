@@ -237,11 +237,12 @@ items:
 
   # C14: 异常处理完备性（WARN）——staged py 文件过 ruff（E722 裸 except / BLE001 盲捕 /
   # TRY400 except 内 error 应 exception / TRY401 冗余插值 / G 系列 logging）
-  # 降级原则（陷阱2）：ruff 未安装/配置缺失 → skip 不 FAIL
+  # 降级原则（陷阱2）：ruff 未安装 → 降级 skip 不 FAIL；配置文件缺失 → 明确失败（任务 2612041631）
+  # 2026-12-07 模板修好后先以告警运行；恢复硬拦由用户决定（LOOP 2612041617）
   - id: C14
     name: 异常处理完备性
     auto: true
-    severity: REJECT
+    severity: WARN
     check:
       type: command
       cmd: >
@@ -251,9 +252,9 @@ items:
         RUFF=$(command -v ruff || echo "");
         [ -z "$RUFF" ] && { echo "ruff 未安装，降级 skip（不 FAIL）"; exit 0; };
         RUFF_TOML="{vault_root}/05-System/自动化脚本/pypi/nexusos-gate/etc/ruff-nexus.toml";
-        [ -f "$RUFF_TOML" ] || { echo "ruff-nexus.toml 缺失，skip"; exit 0; };
+        [ -f "$RUFF_TOML" ] || { echo "ruff-nexus.toml 缺失：$RUFF_TOML" >&2; exit 1; };
         out=$($RUFF check --config "$RUFF_TOML" $py_changed 2>&1);
-        echo "$out" | head -15;
+        echo "$out" | head -15; echo "$out" | head -15 >&2;
         echo "$out" | grep -qE "E722|BLE001|TRY400|TRY401|G[0-9]{3}" && exit 1 || echo "C14 ruff 异常处理检查通过"
       expect_rc: 0
       timeout: 60
@@ -261,10 +262,11 @@ items:
   # C15: 可观测性（WARN）——staged diff 新增 except 块必须有 logger.warning/error/exception
   # （或显式 `# silent: 理由` 声明静默）；仅 logger.debug=吞错命中（main.py:289 同款坑）。
   # 语义层检查 ruff 覆盖不了，走自研 audit_checks.py
+  # 2026-12-07 模板修好后先以告警运行；恢复硬拦由用户决定（LOOP 2612041617）
   - id: C15
     name: 可观测性（except 块必须有日志）
     auto: true
-    severity: REJECT
+    severity: WARN
     check:
       type: command
       cmd: >
@@ -272,24 +274,25 @@ items:
         py_changed=$(git -c core.quotepath=off diff --cached --name-only --diff-filter=d 2>/dev/null | grep -E '\.py$' || true);
         [ -z "$py_changed" ] && { echo "no py staged, skip"; exit 0; };
         AUDIT="{vault_root}/05-System/自动化脚本/pypi/nexusos-gate/etc/audit_checks.py";
-        [ -f "$AUDIT" ] || { echo "audit_checks.py 缺失，skip"; exit 0; };
-        python3 "$AUDIT" observability "${PROJECT_ROOT:-.}"
+        [ -f "$AUDIT" ] || { echo "audit_checks.py 缺失：$AUDIT" >&2; exit 1; };
+        out=$(python3 "$AUDIT" observability "${PROJECT_ROOT:-.}" 2>&1); rc=$?; echo "$out"; echo "$out" >&2; exit $rc
       expect_rc: 0
       timeout: 30
 
   # C16: 跨端契约提醒（WARN）——diff 触及 Redis 键读写/API 路由/WS 频道 →
   # 强制提醒"任务书须附写读双方对齐证据"（今晚 12 断链全是键格式/TTL/枚举/字段名四模式）
+  # 2026-12-07 模板修好后先以告警运行；恢复硬拦由用户决定（LOOP 2612041617）
   - id: C16
     name: 跨端契约提醒
     auto: true
-    severity: REJECT
+    severity: WARN
     check:
       type: command
       cmd: >
         cd "${PROJECT_ROOT:-.}";
         AUDIT="{vault_root}/05-System/自动化脚本/pypi/nexusos-gate/etc/audit_checks.py";
-        [ -f "$AUDIT" ] || { echo "audit_checks.py 缺失，skip"; exit 0; };
-        python3 "$AUDIT" contract "${PROJECT_ROOT:-.}"
+        [ -f "$AUDIT" ] || { echo "audit_checks.py 缺失：$AUDIT" >&2; exit 1; };
+        out=$(python3 "$AUDIT" contract "${PROJECT_ROOT:-.}" 2>&1); rc=$?; echo "$out"; echo "$out" >&2; exit $rc
       expect_rc: 0
       timeout: 30
 
@@ -309,6 +312,7 @@ items:
   # C18: 注释审计（WARN，T1648）——§7.7 机器化：①diff 触及 def/class 无 docstring
   # ②新增 # 注释纯 ASCII 疑似英文模板 ③连续≥3 行 # 呈代码特征=注释掉的代码。
   # WARN 提醒非禁止；跑稳 2 轮误报率 <20% 再评估升 REJECT（循 C13/C14 节奏）。
+  # 2026-12-07 模板修好后先以告警运行；恢复硬拦由用户决定（LOOP 2612041617）
   - id: C18
     name: 代码注释审计（docstring/中文白话/残渣）
     auto: true
@@ -320,7 +324,7 @@ items:
         py_changed=$(git -c core.quotepath=off diff --cached --name-only --diff-filter=d 2>/dev/null | grep -E '\.py$' || true);
         [ -z "$py_changed" ] && { echo "no py staged, skip"; exit 0; };
         AUDIT="{vault_root}/05-System/自动化脚本/pypi/nexusos-gate/etc/audit_checks.py";
-        [ -f "$AUDIT" ] || { echo "audit_checks.py 缺失，skip"; exit 0; };
-        python3 "$AUDIT" comment "${PROJECT_ROOT:-.}"
+        [ -f "$AUDIT" ] || { echo "audit_checks.py 缺失：$AUDIT" >&2; exit 1; };
+        out=$(python3 "$AUDIT" comment "${PROJECT_ROOT:-.}" 2>&1); rc=$?; echo "$out"; echo "$out" >&2; exit $rc
       expect_rc: 0
       timeout: 30
