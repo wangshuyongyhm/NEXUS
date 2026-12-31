@@ -337,6 +337,7 @@ def register_agent(
     session_id: str = "",
     current_task: str = "",
     status: str = "init",
+    host_session: str = "",
 ) -> Dict[str, Any]:
     """Agent 注册到在场景（init 时调用）。
 
@@ -346,7 +347,8 @@ def register_agent(
         session_id: 会话 ID（如 zcode 的 sess_xxx）
         current_task: 当前任务描述
         status: 状态（init/working/idle/blocking/done）
-    Returns:
+        host_session: 宿主工具给这个窗口发的会话号（任务 2612300134；ZCode 钩子从 CLAUDE_SESSION_ID 取）。
+            master_wake 只认它定位主会话；不带就沿用记录里原有的值（router 类重注册不该把它抹掉）
         更新后的完整在场景
     Raises:
         ValueError: agent 身份校验失败，或名字已退役（不进在场表）
@@ -374,6 +376,7 @@ def register_agent(
             raise ValueError(f"{agent} 不是主控名单内的名字，不能登记为主控")
         if not str(session_id or "").strip():
             raise ValueError("登记为主控必须带 session_id（会话号）——主控身份要能被追溯")
+    host_session = str(host_session or "").strip()
     with _sessions_lock():
         sessions = load_sessions()
         sessions[agent] = {
@@ -384,6 +387,7 @@ def register_agent(
             "last_heartbeat": now_iso(),
             "status": status,
             "current_task": current_task,
+            "host_session": host_session or sessions.get(agent, {}).get("host_session", ""),
         }
         save_sessions(sessions)
     if session_id:
@@ -399,6 +403,7 @@ def heartbeat_agent(
     context_pct: Optional[int] = None,
     session_id: str = "",
     role: str = "",
+    host_session: str = "",
 ) -> Dict[str, Any]:
     """Agent 心跳更新（每 60s 调用）。
 
@@ -412,9 +417,12 @@ def heartbeat_agent(
               带 orchestrator 且名字在主控名单（may_orchestrate）→ 重建成主控，
               否则重建成执行者（防主控离开 15 分钟被清理后悄悄降级）；
               记录已存在时角色与会话号不被心跳改变（保持现状）。
-    Returns:
-        更新后的完整在场景
+        host_session: 宿主会话号（任务 2612300134）。与角色、会话号不同：它是「现在在哪个窗口」的事实，
+              主控换窗口就会变，所以记录已在时也跟着刷新（空值不覆盖）；重建分支照常带上
+        Returns:
+            更新后的完整在场景
     """
+    host_session = str(host_session or "").strip()
     # Task538 修复3: validate_agent（原无校验——未注册/恶意名直接 auto-register）
     valid, reason = validate_agent(agent)
     if not valid:
@@ -448,6 +456,7 @@ def heartbeat_agent(
                 "role": _recreated_role,
                 "session_id": session_id or "",
                 "started": now_iso(),
+                "host_session": host_session,
             }
             if _backfill_task:
                 sessions[agent]["current_task"] = _backfill_task
@@ -469,8 +478,70 @@ def heartbeat_agent(
             entry["current_task"] = current_task
         if context_pct is not None:
             entry["context_pct"] = context_pct
+        if host_session:
+            entry["host_session"] = host_session
         save_sessions(sessions)
     return sessions
+
+
+def auto_map_host_session(agent: str, host_session: str) -> str:
+    """宿主会话号顺手登记进 ZCode 会话映射表（任务 2612300140 · G12；口径见 hooks.session_map_register.auto_register）。
+
+    映射表是钩子认身份的唯一真源：批重启后 SessionStart 钩子没重跑，窗口就一直「未绑映射」——代答守卫按 G12 拒答。
+    在场记录里一有宿主会话号就补登记，钩子下一拍就认得这个窗口。写不进去只留一行日志，绝不影响到场声明本身。
+    返回 auto_register 的结果串；出错返回 error:<异常名>。"""
+    try:
+        from nexusos_xdr.hooks import session_map_register
+        return session_map_register.auto_register(agent, host_session)
+    except Exception as e:  # silent: 附带的映射登记失败只记日志，不拖累在场声明  # noqa: BLE001
+        logger.warning("[presence] host_session 自动登记映射失败（不影响声明）: %s: %s", type(e).__name__, e)
+        return f"error:{type(e).__name__}"
+
+
+def set_host_session(agent: str, host_session: str) -> Dict[str, Any]:
+    """声明某 Agent 现在所在的宿主会话（任务 2612300134；ZCode 钩子每次工具调用刷一遍）。
+
+    记录已在：只改 host_session——值变了才写盘并落一条 host_session 事件；活性、状态、任务一概不动，
+    这不是心跳，别让一条声明把别人判成在线。记录不在：走 heartbeat_agent 的重建分支建一条带会话号与角色的，
+    免得下一条不带会话号的心跳（wait_callback 替 caller 打的那种）把它重建成没会话号的空壳。
+    两条分支都顺手把会话号登记进 ZCode 会话映射表（auto_map_host_session，任务 2612300140 · G12）。
+    返回 {"agent","host_session","changed","created","role","session_map"}。
+    Raises:
+        ValueError: host_session 为空，或 agent 身份校验失败／名字已退役
+    """
+    host_session = str(host_session or "").strip()
+    if not host_session:
+        raise ValueError("host_session 不能为空")
+    valid, reason = validate_agent(agent)
+    if not valid:
+        raise ValueError(reason)
+    retired = _retired_reason(agent)
+    if retired:
+        raise ValueError(retired)
+    session_map = auto_map_host_session(agent, host_session)
+    with _sessions_lock():
+        sessions = load_sessions()
+        entry = sessions.get(agent)
+        if entry is not None:
+            changed = entry.get("host_session", "") != host_session
+            if changed:
+                entry["host_session"] = host_session
+                save_sessions(sessions)
+            role = entry.get("role", "")
+    if entry is None:
+        from nexusos_xdr.agents import may_orchestrate  # 局部导入：避免循环依赖
+        role = "orchestrator" if may_orchestrate(agent) else "executor"
+        heartbeat_agent(agent, status="working", session_id=host_session, role=role, host_session=host_session)
+        return {"agent": agent, "host_session": host_session, "changed": True, "created": True, "role": role,
+                "session_map": session_map}
+    if changed:
+        _agent_session_hint[agent] = host_session
+        try:
+            append_event(agent, "host_session", detail=f"host_session 切到 {host_session}")
+        except Exception as _he:  # noqa: BLE001 — 事件留痕失败不影响声明本身
+            logger.warning("[presence] host_session 事件留痕失败: %s", _he)
+    return {"agent": agent, "host_session": host_session, "changed": changed, "created": False, "role": role,
+            "session_map": session_map}
 
 
 def get_active_sessions() -> Dict[str, Any]:

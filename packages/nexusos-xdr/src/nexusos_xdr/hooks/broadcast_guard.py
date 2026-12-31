@@ -66,7 +66,7 @@ def _lookup_session(session: str) -> str:
 def _resolve_identity() -> tuple:
     """返回 (实例名, 命中来源)。
 
-    顺序与 bash 脚本 nexus-agent-identity.sh 一致：环境变量注入 > 会话映射表 > 缺省 zcode。
+    顺序与 bash 脚本 nexus-agent-identity.sh 一致：环境变量注入 > 会话映射表 > 未绑定（unknown，见 main 的不代答）。
     查映射表有两个会话 ID 来源，先 hook 输入里的 session_id，再环境变量 CLAUDE_SESSION_ID——
     这两个 ZCode 都只在指南里声明过，本机没有实测，所以都试；痕迹里会记下各自有没有。
     用标准库内联而不去调 Vault 里的脚本：hook 进程用哪个 python3、能否 import 到 Vault 的包都不受控。
@@ -81,7 +81,7 @@ def _resolve_identity() -> tuple:
         name = _lookup_session(session)
         if name:
             return name, source
-    return "zcode", "default"
+    return "unknown", "unbound"
 
 
 _AGENT_NAME, _IDENTITY_SOURCE = _resolve_identity()
@@ -188,6 +188,17 @@ def _format_wake(pending_items: list) -> str:
 def main():
     _write_trace()
     stdin_data = _STDIN
+
+    if _IDENTITY_SOURCE == "unbound":
+        # 未绑映射不代答（任务 2612300140 · G12）：从前缺省按 zcode 读它的 pending、以它的名义回传，批启动后
+        # 没重登记的窗口就这样替主实例处理广播。钩子只提示、不拦会话（退出码 0）。
+        print(
+            "[broadcast-guard] 身份未绑定（session="
+            f"{os.environ.get('CLAUDE_SESSION_ID') or '无'}，映射表里没有这一行），不代答广播；"
+            "要当主实例请显式绑：nexus-session-bind.sh <会话号> zcode，或注入 NEXUS_ZCODE_AGENT_NAME",
+            file=sys.stderr,
+        )
+        sys.exit(0)
 
     pending = _read_pending()
     if not pending:

@@ -221,6 +221,18 @@ def _build_gate_context(task_id: str, task_path: str, files: list,
     return ctx
 
 
+def _notify_reject(task_id: str, source: str, outcome: str, mode: str, reason: str, status: str) -> None:
+    """回调被凭据闸门拒绝 → 看门狗邮件（任务 2612300140 · G7，实现在 callback/reject_mail.py）。
+
+    被拒的那次回调没进任务台账，别的通道都不会说——enforce 之后「拒」是真拒，主控得知道有单被挡在门外。
+    只为终态与需要决策的回调发（reject_mail.MAIL_STATUSES）；安排失败只记日志，拒绝本身照旧。"""
+    try:
+        from nexusos_xdr.callback import reject_mail
+        reject_mail.notify_rejection(task_id, source, outcome, mode, reason, status=status)
+    except Exception as e:  # noqa: BLE001 — 邮件是附带动作，不能影响拒绝本身
+        logger.warning("[2612300140] 拒绝邮件安排失败: %s", type(e).__name__)
+
+
 async def http_callback(request: Request) -> JSONResponse:
     """小弟 done 回调入口（Task 277 P1-1：替代 19999 /report，走 task_state 单一真相源）。
 
@@ -348,6 +360,7 @@ async def http_callback(request: Request) -> JSONResponse:
                             if _outcome1133 == "wrong"
                             else f"完成回调必须出示派单凭据（当前模式 {_mode1133}）")
                 logger.warning(f"[2611231133] {task_id} 回调凭据被拒 outcome={_outcome1133} mode={_mode1133}")
+                _notify_reject(task_id, source, _outcome1133, _mode1133, _why1133, status)
                 return JSONResponse({
                     "ok": False, "rejected": True, "reason": _why1133,
                     "credential_outcome": _outcome1133, "mode": _mode1133,
@@ -368,6 +381,7 @@ async def http_callback(request: Request) -> JSONResponse:
                        f"{type(_cg_e1133).__name__}: {_cg_e1133}")
         # 2611239908：报告通道是正当的求助流量，闸门自身异常也不该把它拒掉（只记录）
         if _mode_fb1133 == "enforce" and not _miss_report1133:
+            _notify_reject(task_id, source, "gate_error", _mode_fb1133, f"凭据闸门异常 {type(_cg_e1133).__name__}", status)
             return JSONResponse({
                 "ok": False, "rejected": True,
                 "reason": f"凭据闸门异常（强制模式拒绝）: {type(_cg_e1133).__name__}",

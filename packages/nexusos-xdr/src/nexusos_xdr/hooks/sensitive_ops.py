@@ -3423,8 +3423,15 @@ def _notify_self_approve(rec, ident, source) -> str:
     detail = (f"主控自批：批次 {rec.get('batch_id')}，执行者 {rec.get('agent') or '?'}，"
               f"任务 {rec.get('task_ref') or '（没写）'}，主控 {ident['name']}；"
               f"授权来源：{_note_text(source) or '（没写）'}")
-    body = json.dumps({"agent": ident["name"], "type": "sensitive_batch_self_approve", "detail": detail},
-                      ensure_ascii=False).encode()
+    return _post_batch_event("sensitive_batch_self_approve", detail, ident["name"])
+
+
+def _post_batch_event(event_type, detail, agent) -> str:
+    """整批批准类动作做成之后往总线发一条事件（主控自批、声明人批准共用一个出口）。干跑开关为 1 不发；
+    发不出去只回一句说明，不影响批准。"""
+    if os.environ.get("NEXUS_SENSITIVE_DRYRUN") == "1":
+        return "dryrun"
+    body = json.dumps({"agent": agent, "type": event_type, "detail": detail}, ensure_ascii=False).encode()
     try:
         req = urllib.request.Request(os.environ.get(EVENT_URL_ENV) or APPROVE_EVENT_URL, data=body,
                                      headers={"Content-Type": "application/json"})
@@ -3441,6 +3448,42 @@ def _warn_self_approve(ref, applicant, ident, rec, source) -> None:
     print("事件：" + _notify_self_approve(rec, ident, source), file=sys.stderr)
 
 
+def _declarer_master_allowed(rec, ident) -> tuple:
+    """代声明它的主控能不能自己批这个批次（任务 2612300139，用户 2026-12-30 23:43「全部修复」裁定、调研报告 G5；
+    LOOP 2612300130 §2A）。从前「声明人不能批自己声明的批次」：主控给执行者代声明之后只能等别的执行者或用户来批，
+    调研实弹里 5 次卡在这里。现在同时成立就放行：调用方是执行者且在主控名单里；祖源是 ZCode 自己的进程
+    （名字可由环境变量给、祖先链给不了，口径同 _self_approve_ancestry——执行者冒一个主控的名字批不走）；
+    批次是它自己代执行者声明的；批次的申请人不是它自己。不用 --self-approve 开关，也不受那个口子到期时刻的约束。
+    执行者侧的制衡没动：申请人不能批自己的（_check_approver），不在主控名单里的名字走不进这条路口。
+    批次过没过期不在这里判——过期由 batch_approve 报「已经过期，要重新声明」，别报成「声明人不能批」。"""
+    if ident["kind"] != "executor" or ident["name"] not in BATCH_DECLARERS:
+        return False, "调用方不在主控名单里"
+    ok, why = _self_approve_ancestry(ident)
+    if not ok:
+        return False, why
+    if rec.get("declared_by_kind") != "executor" or rec.get("declared_by") != ident["name"]:
+        return False, "批次不是调用方自己代执行者声明的"
+    if str(rec.get("agent") or "") == ident["name"]:
+        return False, "批次的申请人就是调用方自己：不能批自己的"
+    return True, ""
+
+
+def _notify_declarer_approve(rec, ident, source) -> str:
+    """声明人批准做成之后往总线发一条事件（任务 2612300139）：与执行者代批、主控自批（带标记那条）分得开。"""
+    detail = (f"声明人批准：批次 {rec.get('batch_id')}，执行者 {rec.get('agent') or '?'}，"
+              f"任务 {rec.get('task_ref') or '（没写）'}，主控 {ident['name']}；"
+              f"授权来源：{_note_text(source) or '（没写）'}")
+    return _post_batch_event("sensitive_batch_declarer_approve", detail, ident["name"])
+
+
+def _warn_declarer_approve(ref, applicant, ident, rec, source) -> None:
+    """声明人批准要显眼：标准错误打一行醒目提示，再往总线发一条事件。"""
+    print(f"⚠️ 声明人批准：{ref} 是你自己（{ident['name']}）给 {applicant or '（空）'} 代声明的，"
+          f"现在由你自己批准（任务 {rec.get('task_ref') or '（没写）'}）；依据：{ident['basis']}；授权来源：{source}",
+          file=sys.stderr)
+    print("事件：" + _notify_declarer_approve(rec, ident, source), file=sys.stderr)
+
+
 def _cli_approve_batch(args) -> int:
     """approve --batch <批次号> --note 文字：整批批准。
 
@@ -3453,6 +3496,9 @@ def _cli_approve_batch(args) -> int:
     带同一个开关可以自己批准（判定表见 _self_approve_allowed）；做成后审计、总线事件、广播、醒目提示
     都记成「主控自批」，与执行者代批分得开。批次不带标记、命令没带开关、调用方不是代声明它的主控——
     照旧按「声明人不能批自己声明的批次」拒（什么都不改，审计仍记 self_approve_denied）。
+    声明人可批（任务 2612300139）：不带开关的路多了一个路口——代声明它的主控、祖源是 ZCode 自己的进程，
+    直接批准自己给执行者声明的批次（判定表见 _declarer_master_allowed）；做成后审计 declarer_approve、
+    总线事件 sensitive_batch_declarer_approve、醒目提示，与执行者代批、主控自批都分得开。祖源不对的照旧拒。
     """
     batch_id = args[0] if args else ""
     if not batch_id:
@@ -3472,13 +3518,16 @@ def _cli_approve_batch(args) -> int:
     # 主控自批（任务 2612181207）：命令带开关、批次带标记、调用方在主控名单里、批次是它自己代执行者声明的、
     # 批次此刻有效——五件事同时成立才放行
     self_ok, not_allowed = _self_approve_allowed(rec_b, ident, "--self-approve" in args)
+    declarer_ok, declarer_why = _declarer_master_allowed(rec_b, ident)     # 声明人可批（任务 2612300139）：不靠开关，靠祖源
     if rec_b.get("declared_by_kind") == "executor" and ident["kind"] == "executor" \
-            and ident["name"] == rec_b.get("declared_by") and not self_ok:
+            and ident["name"] == rec_b.get("declared_by") and not self_ok and not declarer_ok:
         why = (f"调用方 {ident['name']} 声明了批次 {batch_id}（申请人 {applicant}）："
                "声明人不能批自己声明的批次")
         flagged = "--self-approve" in args
         if flagged:      # 带了开关还被拒（任务 2612181208）：没过的是哪一条、名字来路，写进拒绝理由，查台账的人不用再猜
             why += f"（{not_allowed}；名字来路 {ident.get('name_source') or '（无）'}）"
+        else:           # 不带开关被拒（任务 2612300139）：多半是祖源不是 ZCode 自己的进程——写明是哪一条
+            why += f"（声明人可批只认 ZCode 自己的进程：{declarer_why}）"
         _audit_approve("self_approve_denied", f"批次 {batch_id}", applicant, ident, reason=why,
                        name_source=ident.get("name_source") if flagged else None)
         print(f"没有批准：{why}（批次与它名下的申请都没变）", file=sys.stderr)
@@ -3491,12 +3540,17 @@ def _cli_approve_batch(args) -> int:
     if self_ok:
         _audit_approve("self_declared_self_approve", f"批次 {batch_id}", applicant, ident, reason=note,
                        name_source=ident.get("name_source"))
+    elif declarer_ok:
+        _audit_approve("declarer_approve", f"批次 {batch_id}", applicant, ident, reason=note,
+                       name_source=ident.get("name_source"))
     else:
         _audit_approve("executor_proxy_approve" if how == "executor-proxy" else "approver_basis",
                         f"批次 {batch_id}", applicant, ident)
     print(f"{batch_id} -> approved（逐条批准了 {len(done)} 条待批申请）")
     if self_ok:
         _warn_self_approve(f"批次 {batch_id}", applicant, ident, rec, note)
+    elif declarer_ok:
+        _warn_declarer_approve(f"批次 {batch_id}", applicant, ident, rec, note)
     elif how == "executor-proxy":
         _warn_proxy(f"批次 {batch_id}", applicant, ident)
     print("广播：" + broadcast_batch("approve", rec, actor, note, sender=sender), file=sys.stderr)
@@ -3731,6 +3785,9 @@ def _usage() -> int:
           "到期回到由用户或别的执行者批。"
           "自批只认主控自己的进程：祖先链里的客户端程序只能是 zcode-cli，执行者的进程带开关声明、带开关批准都被拒；"
           "脱离了进程树的调用（祖先是 launchd 这类，判不出）同样按拒。"
+          "声明人可批（任务 2612300139，用户 2026-12-30 23:43「全部修复」裁定）：代声明它的主控不用开关也能直接"
+          "approve --batch 批次号 --note 文字 批准自己给执行者声明的批次——同样只认 zcode-cli 自己的进程；"
+          "执行者不能批自己名下的东西这道门没动。"
           "干跑开关（NEXUS_SENSITIVE_DRYRUN=1）只拦外发（广播、总线事件），不拦落账："
           "在真实台账上干跑一遍自批，会留下真批次与真批准——要试就用 NEXUS_SENSITIVE_BATCH_FILE 与 "
           "NEXUS_SENSITIVE_REQUESTS_FILE 把状态文件指到临时目录。")

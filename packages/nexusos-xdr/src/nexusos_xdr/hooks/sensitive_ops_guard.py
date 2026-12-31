@@ -439,6 +439,14 @@ def handle(data: dict, cfg=None) -> str:
     rid, action, action_note = so.classify_ex(command=command, path=path, cfg=cfg, agent=agent,
                                               content=_content if isinstance(_content, str) else None)
     if not rid:
+        # 2612300135：守卫没看出问题的写命令，放行 5 秒后核一遍有没有写到受保护路径——写到了却没出申请，就是绕过了守卫
+        # （变量中转面）。观察器脱离着跑，这里不等它；起不来、跑岔了都不影响这一次放行。试跑不观察。
+        if not dry:
+            try:
+                import guard_bypass_detector  # 同目录，随 hooks 三处同步；函数内导入：它缺了只少一道网，不碰判定
+                guard_bypass_detector.watch_after_allow(agent, command, path, cfg)
+            except Exception:  # silent: 观察器起不来不影响放行——钩子的本行是判定，不是观测  # noqa: BLE001 观察器起不来不影响放行——钩子的本行是判定，不是观测
+                pass
         return None  # 普通操作：零输出零痕迹
 
     if action == "log":

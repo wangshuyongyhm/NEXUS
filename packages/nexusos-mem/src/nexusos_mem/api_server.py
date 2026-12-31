@@ -1161,6 +1161,16 @@ class APIHandler(BaseHTTPRequestHandler):
                 import sys
                 print(f"[1533] 血缘挂边失败（不阻断写入）kid={kid}: {_pe}",
                       file=sys.stderr, flush=True)
+        # 2612300143 G8：坑复发检测——新 pitfall 与既有同族坑 ≥2 条即复发：老坑标 recurred、未决池挂 L0→L1 升级候选。
+        # 增值不是主链路：失败只回报，写入响应照常；dedupe 命中（同内容已存在）不算新坑。
+        recurrence = None
+        if not deduped and ktype == "pitfall":
+            try:
+                from nexusos_mem.recurrence import detect as _detect_recurrence
+                recurrence = _detect_recurrence(kb, kid, title, tags, source_agent=agent_id)
+            except Exception as _re:  # noqa: BLE001 — 检测失败不阻断写入
+                import sys
+                print(f"[2612300143] 坑复发检测失败（不阻断写入）kid={kid}: {_re}", file=sys.stderr, flush=True)
         # [Task 376 P0-3] 降级检测：add_knowledge 内部 embedding 失败会写 NULL
         # （向量检索永远搜不到），shadow_code 分配失败写 None，但原版仍返 201，
         # 调用方以为完全成功。现查 PG 确认 embedding 状态，响应加 degraded 标记。
@@ -1194,6 +1204,7 @@ class APIHandler(BaseHTTPRequestHandler):
             "agent_id": agent_id,
             "relations_added": relations_added,
             "provenance_attached": provenance_attached,  # Task1533
+            "recurrence": recurrence,  # 2612300143 G8：{family_n, family, recurred_ids, pool, sig, keys} 或 None
         }
         if degraded_reasons:
             response["degraded"] = True

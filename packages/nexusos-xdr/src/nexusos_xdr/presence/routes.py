@@ -4,7 +4,7 @@ from nexusos_xdr.proc_origin import wrap as _origin_wrap
 """nexusos_xdr.presence.routes — NEXUS-PRESENCE HTTP 路由域（Task604 #57 批次③子包化试点）。
 
 从 mcp_server.py 物理迁入（行为零变化——函数体原样搬家，只整容器不整形容）：
-    /session/register /unregister /heartbeat /active /event /events
+    /session/register /unregister /heartbeat /active /event /events /host-session
     /broadcast /op-log(POST+GET)
 
 架构（试点模式，后续批次复用）：
@@ -230,7 +230,7 @@ def _reset_renewal_state_for_tests() -> None:
 
 
 def register_routes(mcp: Any, issue_search_cred: Callable[[str, str], Optional[str]]) -> None:
-    """在 mcp 实例上显式注册 presence 域全部 HTTP 路由（9 函数 10 路由）。
+    """在 mcp 实例上显式注册 presence 域全部 HTTP 路由（10 函数 11 路由）。
 
     跨模块契约:
         mcp_server 启动处（模块加载尾部）调用一次，且必须在 mcp 启动监听前——
@@ -257,6 +257,8 @@ def register_routes(mcp: Any, issue_search_cred: Callable[[str, str], Optional[s
         _origin_wrap(http_session_unregister, "unregister", 19998))
     mcp.custom_route("/session/heartbeat", methods=["POST"])(
         _origin_wrap(http_session_heartbeat, "heartbeat", 19998))
+    mcp.custom_route("/session/host-session", methods=["POST"])(
+        _origin_wrap(http_session_host_session, "host-session", 19998))
     mcp.custom_route("/session/active", methods=["GET"])(http_session_active)
     mcp.custom_route("/session/event", methods=["POST"])(
         _origin_wrap(http_session_event, "session_event", 19998))
@@ -289,6 +291,7 @@ async def http_session_register(request: Request) -> JSONResponse:
             session_id=body.get("session_id", ""),
             current_task=body.get("current_task", ""),
             status=body.get("status", "init"),
+            host_session=body.get("host_session", ""),
         )
         # Task543: reg_kind=router 的重注册写专用 type（与 MCP 入口一致，观测器不误报）
         _evt_type_543 = "router_register" if body.get("reg_kind") == "router" else "init"
@@ -322,9 +325,13 @@ async def http_session_register(request: Request) -> JSONResponse:
         else:
             _search_cred = None
             logger.warning("[presence] _issue_search_cred 未注入，register 跳过 search_cred 签发")
-        return sessions, init_context, _search_cred, _machine_hit
+        # 任务 2612300140 · G12：记录里已有宿主会话号（PreToolUse 钩子刷的）就顺手登记进 ZCode 会话映射表——批重启后
+        # SessionStart 钩子没重跑的窗口靠这一下补上「未绑映射」；没有就不动（钩子刷到那一拍，set_host_session 也会登）
+        _host = str((sessions.get(agent) or {}).get("host_session") or "").strip()
+        _map_note = session_state.auto_map_host_session(agent, _host) if _host else "skipped:no-host-session"
+        return sessions, init_context, _search_cred, _machine_hit, _host, _map_note
     try:
-        sessions, init_context, _search_cred, _machine_hit = await anyio.to_thread.run_sync(_register_sync)
+        sessions, init_context, _search_cred, _machine_hit, _host, _map_note = await anyio.to_thread.run_sync(_register_sync)
     except ValueError as e:
         # Task524 P1-1a: 未注册 agent 等身份校验失败——客户端错返 400（原裸 500）
         return JSONResponse({"error": str(e)}, status_code=400)
@@ -348,6 +355,10 @@ async def http_session_register(request: Request) -> JSONResponse:
         "ok": True, "agent": agent, "active": list(sessions.keys()),
         "init_context": init_context,
         "pending_approvals": _pending,
+        # 任务 2612300140 · G12：宿主会话号固定回传（没有给空串）——登记方据此知道在场记录认的是哪个窗口；
+        # session_map 是顺手登记映射表的结果（did / exists / bound-elsewhere / skipped:* / error:*）
+        "host_session": _host,
+        "session_map": _map_note,
         **({"search_credential_id": _mask_tail(_search_cred)} if _search_cred else {}),
         **({"search_credential_refused": "machine_identity"} if _machine_hit else {}),
     })
@@ -416,6 +427,7 @@ async def http_session_heartbeat(request: Request) -> JSONResponse:
             # 2611230963 乙：心跳透传角色与会话号（重建记录时按名单定角色用）
             session_id=body.get("session_id", ""),
             role=body.get("role", ""),
+            host_session=body.get("host_session", ""),
         )
         return sessions, session_state.now_iso()
     try:
@@ -448,6 +460,31 @@ async def http_session_heartbeat(request: Request) -> JSONResponse:
     _hb_role = str((sessions.get(agent) or {}).get("role") or "executor")
     maybe_schedule_search_renewal(agent, _hb_role, status=str(body.get("status", "working")))
     return JSONResponse({"ok": True, "agent": agent, "heartbeat_at": hb_at})
+
+
+async def http_session_host_session(request: Request) -> JSONResponse:
+    """声明某 Agent 现在所在的宿主会话（任务 2612300134；ZCode 钩子每次工具调用刷一遍）。
+
+    Body: {"agent":"zcode","host_session":"sess_…"}
+    只动 host_session——不刷活性、不改状态与任务；记录不在时按 heartbeat_agent 的重建分支建一条带会话号与角色的。
+    master_wake 只认这里的值定位主会话（唯一真源，不再读 LOOP.md、不再二次比对）。
+    """
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"error": "无效 JSON"}, status_code=400)
+    agent = str(body.get("agent", "") or "")
+    host_session = str(body.get("host_session", "") or "").strip()
+    if not agent or not host_session:
+        return JSONResponse({"error": "缺少 agent 或 host_session"}, status_code=400)
+    try:
+        result = await anyio.to_thread.run_sync(session_state.set_host_session, agent, host_session)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except Exception as e:  # noqa: BLE001 — 路由兜底：任何异常都回 500 并留痕，不让总线崩
+        logger.exception("HTTP /session/host-session 异常")
+        return JSONResponse({"error": str(e)}, status_code=500)
+    return JSONResponse({"ok": True, **result})
 
 
 async def http_session_active(request: Request) -> JSONResponse:
@@ -498,6 +535,7 @@ async def http_session_event(request: Request) -> JSONResponse:
                     current_task=body.get("current_task", ""),
                     session_id=body.get("session_id", ""),
                     role=body.get("role", ""),
+                    host_session=body.get("host_session", ""),
                 )
             except ValueError:
                 pass  # silent: 退役名/非法名不复活，事件主流程照走

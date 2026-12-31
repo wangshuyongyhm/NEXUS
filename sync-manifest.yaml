@@ -686,3 +686,29 @@ entries:
   - src: 05-System/自动化脚本/pypi/nexusos-xdr/src/nexusos_xdr/task_aliases.py
     dst: packages/nexusos-xdr/src/nexusos_xdr/task_aliases.py
     rename: null
+
+  # ── escalation 2.0 随包扩面（用户 2026-12-31 08:58 裁定，A3b 口径：随包，agents/clients 不随）──
+  - src: 05-System/自动化脚本/nexusos_xdr/nexus-escalate.sh
+    dst: packages/nexusos-xdr/src/nexusos_xdr/escalation_entry.sh
+    rename: null
+  - src: 05-System/自动化脚本/pypi/nexusos-xdr/src/nexusos_xdr/escalation.py
+    dst: packages/nexusos-xdr/src/nexusos_xdr/escalation.py
+    rename: null
+  - src: 05-System/自动化脚本/pypi/nexusos-xdr/src/nexusos_xdr/escalation_ledger.py
+    dst: packages/nexusos-xdr/src/nexusos_xdr/escalation_ledger.py
+    rename: null
+  - src: 05-System/自动化脚本/pypi/nexusos-xdr/src/nexusos_xdr/escalation_dispatcher.py
+    dst: packages/nexusos-xdr/src/nexusos_xdr/escalation_dispatcher.py
+    rename: null
+  - src: 05-System/自动化脚本/pypi/nexusos-xdr/src/nexusos_xdr/etc/escalation-routing.yaml
+    dst: packages/nexusos-xdr/src/nexusos_xdr/etc/escalation-routing.yaml
+    rename: null
+  - src: 05-System/自动化脚本/pypi/nexusos-xdr/tests/test_2612300118_escalation_entry.py
+    dst: packages/nexusos-xdr/tests/test_2612300118_escalation_entry.py
+    rename: null
+  - src: 05-System/自动化脚本/pypi/nexusos-xdr/tests/test_2612300118_dispatcher.py
+    dst: packages/nexusos-xdr/tests/test_2612300118_dispatcher.py
+    rename: null
+  - src: 05-System/自动化脚本/pypi/nexusos-xdr/src/nexusos_xdr/sentinel_registry.py
+    dst: packages/nexusos-xdr/src/nexusos_xdr/sentinel_registry.py
+    rename: null

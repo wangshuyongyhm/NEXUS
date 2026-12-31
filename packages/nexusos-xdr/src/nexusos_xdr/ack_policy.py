@@ -11,6 +11,10 @@
 开关：`~/.nexus/xdr/ack-policy.json`，两个键各取 `record` / `enforce`，**每次请求读**
 （缺失/坏/值不认识 → 一律 record，默认只记录）。不用环境变量（那要重启才生效）。
 
+升档判据（任务 2612300140 · G7）：同一文件里再写三个元数据键——`upgrade_rule`（一句话判据）、`observe_since`
+（观察起始日）、`remind_on`（到期提醒日），后两个是 YYYY-MM-DD。到期（今天 ≥ remind_on）而两个开关还在 record 时，
+master_pulse 每天在脉搏里带一行提醒（⑧），直到有人把开关切成 enforce 或把提醒日往后挪。读数见 upgrade_due()。
+
 热路径：读一个小文件 + 追加一行 JSONL + 一条事件；签收路径上多一次按主键查凭据持有者
 （`cred_bearer`，单行 SELECT），没有别的连库开销。
 """
@@ -28,6 +32,7 @@ logger = logging.getLogger("nexusos_xdr.ack_policy")
 MODE_RECORD = "record"
 MODE_ENFORCE = "enforce"
 KEYS = ("ack_identity", "defer_judge")
+UPGRADE_KEYS = ("upgrade_rule", "observe_since", "remind_on")   # 升档判据元数据（2612300140 · G7）：缺了不影响两个开关
 
 # 签收判定结果
 V_VERIFIED_CALLER = "verified_caller"      # 派单方本人
@@ -80,6 +85,33 @@ def read_policy() -> dict:
         elif v:
             logger.warning("[2611239003] 开关 %s 的值不认识（%r），按 record", k, v)
             out["note"] = (out["note"] + f"；{k} 值不认识").lstrip("；")
+    for k in UPGRADE_KEYS:   # 升档判据三键：原样带回（非空才带），不在请求路径上用，只给 upgrade_due / 状态接口读
+        v = str(data.get(k, "") or "").strip()
+        if v:
+            out[k] = v
+    return out
+
+
+def upgrade_due(today: Optional[str] = None) -> dict:
+    """record 观察期到没到期（任务 2612300140 · G7）。
+
+    到期 = 今天 ≥ remind_on 且两个开关还都在 record。只读开关文件、不读台账——「零误拒」由主控对着状态接口的
+    counts 自己核（acked_rejected / acked_unverified），这里不替人下结论，只负责到日子提醒。
+    返回 {due, day, observe_since, remind_on, observed_days, rule, modes[, note]}；today 给 YYYY-MM-DD（测试注入时钟）。"""
+    pol = read_policy()
+    day = str(today or datetime.now().astimezone().date().isoformat())
+    out = {"due": False, "day": day, "observe_since": pol.get("observe_since", ""), "remind_on": pol.get("remind_on", ""),
+           "observed_days": None, "rule": pol.get("upgrade_rule", ""), "modes": {k: pol[k] for k in KEYS}}
+    try:
+        remind = datetime.strptime(str(out["remind_on"]), "%Y-%m-%d").date()
+        since = datetime.strptime(str(out["observe_since"]), "%Y-%m-%d").date()
+        today_d = datetime.strptime(day, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        out["note"] = ("observe_since / remind_on 不是 YYYY-MM-DD（不提醒）" if out["remind_on"] and out["observe_since"]
+                       else "开关文件里没写 observe_since / remind_on（不提醒）")
+        return out
+    out["observed_days"] = (today_d - since).days
+    out["due"] = today_d >= remind and all(v == MODE_RECORD for v in out["modes"].values())
     return out
 
 
@@ -258,6 +290,7 @@ def stats(hours: int = 24) -> dict:
         "window_hours": hours,
         "counts": counts,
         "pending_ack_tasks": pending_ack_tasks(),
+        "upgrade": upgrade_due(),   # 升档判据读数（2612300140 · G7）：到期没有、观察了几天
         "policy_file": str(_policy_file()),
         "ledger_bad_lines": bad,
     }
