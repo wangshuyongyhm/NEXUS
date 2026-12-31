@@ -1,0 +1,17 @@
+# escalation-routing.yaml — NEXUS 2.0 上报路由表（任务 2612300122；结构照 approval-routing.yaml，加载照 approval_router._cfg）
+# 设计定稿：task/2612300118-loop-nexus2-escalation/input/design.md §2.3（zcode 会话 2612301849，2026-12-30 19:33）。
+# 四档判定（loop / task / peer / none）只读 approval_router.authorization_chain() 的返回，这里不重写；本表只放 2.0 特有项。
+# 台账=escalation-tickets.jsonl（escalation_ledger.py，追加+折叠）；路径可被 env NEXUS_ESCALATION_TICKETS_FILE 覆盖。
+version: 1
+
+escalation:
+  types:                       # 事件类型 → 红线/非红线；红线的一律即时单发邮件用户（不走链内主控）
+    req_blocked:   {redline: false}
+    need_decision: {redline: false}
+    stall_alert:   {redline: false}
+    status_report: {redline: false}
+    custom:        {redline: false}
+  nudges: {peer_after_min: 30, user_after_min: 60, dead_after_hours: 24}   # dispatcher 的三档超时（B 单 escalation_dispatcher 读）
+
+mail:
+  immediate: true              # 2.0 上报邮件一律即时单发（不走 approval 的 immediate_rules 白名单）
